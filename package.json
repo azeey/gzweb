@@ -36,7 +36,8 @@
     "test": "jest",
     "build": "rimraf dist && tsc && rollup -c",
     "format": "prettier --write .",
-    "prepare": "husky"
+    "prepare": "husky",
+    "serve:serverless": "node scripts/serve_serverless.mjs"
   },
   "lint-staged": {
     "**/*": "prettier --write --ignore-unknown"

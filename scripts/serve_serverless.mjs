@@ -1,0 +1,407 @@
+#!/usr/bin/env node
+/**
+ * Zero-backend static HTTP server with COOP/COEP headers for 100% serverless
+ * in-browser Gazebo (`demo/serverless_gazebo.html` + Bevy WebGPU + MuJoCo Wasm).
+ *
+ * Uses only Node.js built-ins (no native gz-sim, no Zenoh, no ws_bridge).
+ *
+ * Usage:
+ *   node scripts/serve_serverless.mjs [--port 8080] [--host 127.0.0.1] \
+ *     [--pkg-dir <bevy_renderer/pkg>] [--wasm-sim-dir <wasm_build/dist>] \
+ *     [--worlds-dir <wasm_build/worlds>] [--asset-root <dir>]...
+ */
+
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const GZWEB_ROOT = path.resolve(__dirname, "..");
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".sdf": "application/xml; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".glb": "model/gltf-binary",
+  ".gltf": "model/gltf+json",
+  ".bin": "application/octet-stream",
+  ".hdr": "image/vnd.radiance",
+  ".exr": "image/x-exr",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".obj": "text/plain; charset=utf-8",
+  ".mtl": "text/plain; charset=utf-8",
+  ".stl": "model/stl",
+  ".dae": "model/vnd.collada+xml",
+};
+
+function parseArgs(argv) {
+  const opts = {
+    host: "127.0.0.1",
+    port: 8080,
+    pkgDir: process.env.GZ_BEVY_PKG_DIR || "",
+    wasmSimDir: process.env.GZ_WASM_SIM_DIR || "",
+    worldsDir: process.env.GZ_WASM_WORLDS_DIR || "",
+    assetRoots: [],
+  };
+
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if ((a === "--port" || a === "-p") && argv[i + 1]) {
+      opts.port = Number(argv[++i]);
+    } else if (a === "--host" && argv[i + 1]) {
+      opts.host = argv[++i];
+    } else if (a === "--pkg-dir" && argv[i + 1]) {
+      opts.pkgDir = argv[++i];
+    } else if (a === "--wasm-sim-dir" && argv[i + 1]) {
+      opts.wasmSimDir = argv[++i];
+    } else if (a === "--worlds-dir" && argv[i + 1]) {
+      opts.worldsDir = argv[++i];
+    } else if (a === "--asset-root" && argv[i + 1]) {
+      opts.assetRoots.push(argv[++i]);
+    }
+  }
+
+  // Auto-detect sibling rotary workspace paths when not passed explicitly.
+  const rotaryExt = path.resolve(
+    GZWEB_ROOT,
+    "../../rotary/src/gz-sim/external_renderer",
+  );
+  if (!opts.pkgDir && fs.existsSync(path.join(rotaryExt, "bevy_renderer/pkg"))) {
+    opts.pkgDir = path.join(rotaryExt, "bevy_renderer/pkg");
+  }
+  if (
+    !opts.wasmSimDir &&
+    fs.existsSync(path.join(rotaryExt, "wasm_build/dist"))
+  ) {
+    opts.wasmSimDir = path.join(rotaryExt, "wasm_build/dist");
+  }
+  if (
+    !opts.worldsDir &&
+    fs.existsSync(path.join(rotaryExt, "wasm_build/worlds"))
+  ) {
+    opts.worldsDir = path.join(rotaryExt, "wasm_build/worlds");
+  }
+
+  // Collect canonicalized static asset roots.
+  const candidateRoots = [
+    ...opts.assetRoots,
+    opts.worldsDir,
+    rotaryExt,
+    path.resolve(GZWEB_ROOT, "../../rotary/install/share/gz"),
+    path.join(os.homedir(), ".gz/fuel"),
+    ...(process.env.GZ_SIM_RESOURCE_PATH || "").split(path.delimiter),
+  ];
+
+  const seen = new Set();
+  const canonicalRoots = [];
+  for (const r of candidateRoots) {
+    if (!r) continue;
+    try {
+      const real = fs.realpathSync(r);
+      if (fs.statSync(real).isDirectory() && !seen.has(real)) {
+        seen.add(real);
+        canonicalRoots.push(real);
+      }
+    } catch {
+      // Ignore missing optional directories.
+    }
+  }
+  opts.canonicalAssetRoots = canonicalRoots;
+  return opts;
+}
+
+function setSecurityHeaders(res) {
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+  res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+  res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+  res.setHeader("Access-Control-Allow-Origin", "*");
+}
+
+function safeResolveUnder(rootDir, relPath) {
+  if (!rootDir) return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(relPath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0") || decoded.includes("..")) {
+    return null;
+  }
+  const canonicalRoot = fs.realpathSync(rootDir);
+  const candidate = path.resolve(canonicalRoot, decoded.replace(/^\/+/, ""));
+  try {
+    const real = fs.realpathSync(candidate);
+    if (real !== canonicalRoot && !real.startsWith(canonicalRoot + path.sep)) {
+      return null;
+    }
+    return real;
+  } catch {
+    return null;
+  }
+}
+
+function serveFile(req, res, filePath) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      res.writeHead(404);
+      res.end("Not Found");
+      return;
+    }
+  } catch {
+    res.writeHead(404);
+    res.end("Not Found");
+    return;
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  res.writeHead(200, {
+    "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+    "Content-Length": stat.size,
+    "Cache-Control": "no-cache",
+  });
+  if (req.method === "HEAD") {
+    res.end();
+    return;
+  }
+  fs.createReadStream(filePath).pipe(res);
+}
+
+function resolveAssetUri(uri, roots) {
+  let raw = (uri || "").trim();
+  if (!raw || raw.includes("..") || raw.includes("\0")) return null;
+  if (raw.startsWith("file://")) raw = raw.slice(7);
+
+  // 1. Direct absolute path under a registered root
+  if (path.isAbsolute(raw)) {
+    try {
+      const real = fs.realpathSync(raw);
+      for (let i = 0; i < roots.length; i++) {
+        if (real.startsWith(roots[i] + path.sep)) {
+          return {
+            rootIdx: i,
+            relPath: path.relative(roots[i], real).split(path.sep).join("/"),
+          };
+        }
+      }
+    } catch {
+      // Fall through to basename search
+    }
+  }
+
+  // 2. Strip model:// or package:// prefix
+  const stripped = raw.replace(/^(model|package):\/\//, "").replace(/^\/+/, "");
+
+  // 3. Relative path under any root
+  for (let i = 0; i < roots.length; i++) {
+    const found = safeResolveUnder(roots[i], stripped);
+    if (found && fs.statSync(found).isFile()) {
+      return {
+        rootIdx: i,
+        relPath: path.relative(roots[i], found).split(path.sep).join("/"),
+      };
+    }
+  }
+
+  // 4. Shallow recursive lookup (depth <= 4) for filename match (e.g. DamagedHelmet.glb, *.hdr)
+  const targetBase = path.basename(stripped);
+  function walk(dir, depth) {
+    if (depth > 4) return null;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    for (const ent of entries) {
+      if (ent.name === "target" || ent.name === "node_modules" || ent.name === ".git") {
+        continue;
+      }
+      const full = path.join(dir, ent.name);
+      if (ent.isFile() && ent.name === targetBase) {
+        return full;
+      }
+      if (ent.isDirectory()) {
+        const sub = walk(full, depth + 1);
+        if (sub) return sub;
+      }
+    }
+    return null;
+  }
+
+  for (let i = 0; i < roots.length; i++) {
+    const hit = walk(roots[i], 0);
+    if (hit) {
+      const real = fs.realpathSync(hit);
+      if (real.startsWith(roots[i] + path.sep)) {
+        return {
+          rootIdx: i,
+          relPath: path.relative(roots[i], real).split(path.sep).join("/"),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+const opts = parseArgs(process.argv);
+
+const server = http.createServer((req, res) => {
+  setSecurityHeaders(res);
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  const rawUrl = req.url || "/";
+  if (/(^|\/)(?:\.\.|%2e%2e)(\/|$)/i.test(rawUrl.split("?")[0])) {
+    res.writeHead(403);
+    res.end("Forbidden");
+    return;
+  }
+
+  const parsed = new URL(rawUrl, `http://${req.headers.host || "localhost"}`);
+  const pathname = parsed.pathname;
+
+  if (pathname === "/favicon.ico") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (pathname === "/") {
+    res.writeHead(302, { Location: "/demo/serverless_gazebo.html" });
+    res.end();
+    return;
+  }
+
+  if (pathname === "/assets/manifest") {
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    res.end(
+      JSON.stringify({
+        roots: opts.canonicalAssetRoots.map((r, idx) => ({ idx, path: r })),
+      }),
+    );
+    return;
+  }
+
+  if (pathname === "/assets/resolve") {
+    const uri = parsed.searchParams.get("uri") || "";
+    const resolved = resolveAssetUri(uri, opts.canonicalAssetRoots);
+    if (!resolved) {
+      res.writeHead(404);
+      res.end("Asset not found");
+      return;
+    }
+    const urlPath = `/assets/r/${resolved.rootIdx}/${resolved.relPath
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/")}`;
+    if (parsed.searchParams.get("mode") === "json") {
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          url: urlPath,
+          root_idx: resolved.rootIdx,
+          rel_path: resolved.relPath,
+        }),
+      );
+      return;
+    }
+    res.writeHead(302, {
+      Location: urlPath,
+      "X-Resolved-Asset-Url": urlPath,
+    });
+    res.end();
+    return;
+  }
+
+  const assetMatch = pathname.match(/^\/assets\/r\/(\d+)\/(.+)$/);
+  if (assetMatch) {
+    const idx = Number(assetMatch[1]);
+    const root = opts.canonicalAssetRoots[idx];
+    if (!root) {
+      res.writeHead(404);
+      res.end("Unknown asset root");
+      return;
+    }
+    const filePath = safeResolveUnder(root, assetMatch[2]);
+    if (!filePath) {
+      res.writeHead(403);
+      res.end("Forbidden");
+      return;
+    }
+    serveFile(req, res, filePath);
+    return;
+  }
+
+  if (pathname.startsWith("/pkg/")) {
+    const filePath = safeResolveUnder(opts.pkgDir, pathname.slice(5));
+    if (!filePath) {
+      res.writeHead(opts.pkgDir ? 404 : 503);
+      res.end("Bevy Wasm pkg not found");
+      return;
+    }
+    serveFile(req, res, filePath);
+    return;
+  }
+
+  if (pathname.startsWith("/wasm_sim/")) {
+    const filePath = safeResolveUnder(opts.wasmSimDir, pathname.slice(10));
+    if (!filePath) {
+      res.writeHead(opts.wasmSimDir ? 404 : 503);
+      res.end("gz_sim_worker Wasm dist not found");
+      return;
+    }
+    serveFile(req, res, filePath);
+    return;
+  }
+
+  if (pathname.startsWith("/worlds/")) {
+    const filePath = safeResolveUnder(opts.worldsDir, pathname.slice(8));
+    if (!filePath) {
+      res.writeHead(opts.worldsDir ? 404 : 503);
+      res.end("World SDF not found");
+      return;
+    }
+    serveFile(req, res, filePath);
+    return;
+  }
+
+  const staticPath = safeResolveUnder(GZWEB_ROOT, pathname.slice(1));
+  if (!staticPath) {
+    res.writeHead(404);
+    res.end("Not Found");
+    return;
+  }
+  serveFile(req, res, staticPath);
+});
+
+server.listen(opts.port, opts.host, () => {
+  const base = `http://${opts.host}:${opts.port}`;
+  console.log(`Serverless Gazebo static COOP/COEP server listening on ${base}`);
+  console.log(`  gzweb root:    ${GZWEB_ROOT}`);
+  console.log(`  /pkg/:         ${opts.pkgDir || "(not found)"}`);
+  console.log(`  /wasm_sim/:    ${opts.wasmSimDir || "(not found)"}`);
+  console.log(`  /worlds/:      ${opts.worldsDir || "(not found)"}`);
+  console.log(`  asset roots:   ${opts.canonicalAssetRoots.length}`);
+  console.log("");
+  console.log(`  Shapes:        ${base}/demo/serverless_gazebo.html?world=shapes`);
+  console.log(`  DamagedHelmet: ${base}/demo/serverless_gazebo.html?world=damaged_helmet`);
+  console.log(`  Mobile Robot:  ${base}/demo/serverless_gazebo.html?world=mobile_robot`);
+});

@@ -1,0 +1,454 @@
+import {
+  BevyWasmExports,
+  BevyWasmScene,
+  createSabControl,
+  createSabSensorPool,
+  MessagePortLike,
+  readSabControlHeader,
+  readSabRingRecord,
+  readSensorPoolHeader,
+  SAB_BUFFER_KIND,
+  SAB_HEADER_BYTES,
+  SAB_MAGIC,
+  SAB_MSG_TYPE,
+  SAB_RPC_KIND,
+  SAB_VERSION,
+  ServerlessGazebo,
+  WorkerLike,
+  writeSabRingRecord,
+} from "../../src/remote/index";
+import { Topic } from "../../src/Topic";
+import { Transport } from "../../src/Transport";
+
+class FakeMessagePort implements MessagePortLike {
+  public peer: FakeMessagePort | null = null;
+  public onmessage: ((ev: { data: any }) => void) | null = null;
+  public sent: any[] = [];
+  public closed = false;
+
+  public postMessage(msg: any): void {
+    this.sent.push(msg);
+    if (this.peer && this.peer.onmessage && !this.peer.closed) {
+      this.peer.onmessage({ data: msg });
+    }
+  }
+
+  public start(): void {}
+  public close(): void {
+    this.closed = true;
+  }
+}
+
+function createFakeChannel(): {
+  port1: FakeMessagePort;
+  port2: FakeMessagePort;
+} {
+  const port1 = new FakeMessagePort();
+  const port2 = new FakeMessagePort();
+  port1.peer = port2;
+  port2.peer = port1;
+  return { port1, port2 };
+}
+
+class FakeElement {
+  public id = "gz-scene";
+  public tabIndex = 0;
+  public style: Record<string, string> = {};
+  public clientWidth = 800;
+  public clientHeight = 600;
+  public children: FakeElement[] = [];
+  public parentElement: FakeElement | null = null;
+  public appendChild(c: FakeElement) {
+    c.parentElement = this;
+    this.children.push(c);
+    return c;
+  }
+  public removeChild(c: FakeElement) {
+    const i = this.children.indexOf(c);
+    if (i >= 0) this.children.splice(i, 1);
+    c.parentElement = null;
+    return c;
+  }
+  public addEventListener() {}
+  public removeEventListener() {}
+  public getBoundingClientRect() {
+    return { left: 0, top: 0, width: 800, height: 600 };
+  }
+}
+
+function createMockSabWasm(): BevyWasmExports {
+  return {
+    default: jest.fn(async () => {}),
+    start_bevy_v2: jest.fn(),
+    start_bevy_v2_sab: jest.fn(),
+    set_quality_tier: jest.fn(),
+    set_feature: jest.fn(),
+    set_exposure_ev: jest.fn(),
+    set_ibl_intensity: jest.fn(),
+    reset_defaults: jest.fn(),
+    set_camera_pose: jest.fn(),
+    orbit_pan_zoom: jest.fn(),
+    reset_camera: jest.fn(),
+    set_selected_entity: jest.fn(),
+    clear_selection: jest.fn(),
+    set_force_arrow: jest.fn(),
+    ray_pick: jest.fn(() => JSON.stringify({ hit: false })),
+    get_renderer_settings_json: jest.fn(() =>
+      JSON.stringify({
+        backend: "Bevy 0.20 WebGPU",
+        tier: "medium",
+        tier_code: 1,
+        feature_flags: 25,
+        supported_features: 957,
+        exposure_ev: 9.7,
+        ibl_intensity: 450,
+        env_map_url: "",
+        gi_enabled: false,
+      }),
+    ),
+    get_live_stats_json: jest.fn(() =>
+      JSON.stringify({
+        fps: 60,
+        frame_ms: 16.6,
+        visual_count: 6,
+        mesh_count: 6,
+        light_count: 1,
+        node_count: 8,
+        ws_connected: true,
+        backend: "Bevy 0.20 WebGPU (SAB)",
+        tier: "medium",
+        width: 800,
+        height: 600,
+        deltas_received: 12,
+      }),
+    ),
+    get_scene_entities_json: jest.fn(() => JSON.stringify([])),
+  };
+}
+
+describe("SharedArrayBuffer control & sensor ring contract", () => {
+  test("initializes locked 512-byte GZSB v1 header and handles wrap-around zero-tear writes/reads", () => {
+    // Small 4 KiB SAB forces frequent wrap-around across 200 records.
+    const sab = createSabControl(4096);
+    const hdr = readSabControlHeader(sab);
+    expect(hdr.magic).toBe(SAB_MAGIC);
+    expect(hdr.version).toBe(SAB_VERSION);
+    expect(hdr.simToRenOff).toBe(SAB_HEADER_BYTES);
+    expect(hdr.simToRenCap).toBe(2048 - SAB_HEADER_BYTES);
+    expect(hdr.renToSimOff).toBe(2048);
+    expect(hdr.renToSimCap).toBe(2048);
+    expect(hdr.simToRenWriteHead).toBe(0);
+    expect(hdr.renToSimWriteHead).toBe(0);
+
+    for (let i = 0; i < 200; i++) {
+      const payloadLen = 17 + (i % 97); // deliberate non-4-byte-aligned sizes
+      const payload = new Uint8Array(payloadLen);
+      for (let b = 0; b < payloadLen; b++) {
+        payload[b] = (i * 31 + b) & 0xff;
+      }
+
+      const dir = i % 2 === 0 ? "sim_to_ren" : "ren_to_sim";
+      const ok = writeSabRingRecord(
+        sab,
+        dir,
+        SAB_MSG_TYPE.SCENE_DELTA,
+        SAB_RPC_KIND.SENSOR_BATCH,
+        i + 1,
+        payload,
+      );
+      expect(ok).toBe(true);
+
+      const rec = readSabRingRecord(sab, dir);
+      expect(rec).not.toBeNull();
+      expect(rec!.msgType).toBe(SAB_MSG_TYPE.SCENE_DELTA);
+      expect(rec!.rpcKind).toBe(SAB_RPC_KIND.SENSOR_BATCH);
+      expect(rec!.reqId).toBe(i + 1);
+      expect(Array.from(rec!.payload)).toEqual(Array.from(payload));
+    }
+
+    const finalHdr = readSabControlHeader(sab);
+    expect(finalHdr.simToRenNotifySeq).toBe(100);
+    expect(finalHdr.renToSimNotifySeq).toBe(100);
+    expect(readSabRingRecord(sab, "sim_to_ren")).toBeNull();
+    expect(readSabRingRecord(sab, "ren_to_sim")).toBeNull();
+  });
+
+  test("reads 256-byte SensorBufferPoolHeader with BufferKind::SharedArrayBuffer = 5", () => {
+    const pool = createSabSensorPool(65536);
+    const dv = new DataView(pool, 256, 256);
+    dv.setUint32(0, SAB_MAGIC, true);
+    dv.setUint32(4, SAB_VERSION, true);
+    dv.setUint32(8, 7, true); // pool_id
+    dv.setUint32(12, 2, true); // generation
+    dv.setUint32(16, SAB_BUFFER_KIND, true); // 5
+    dv.setUint32(20, 4, true); // slot_count
+    dv.setUint32(24, 4096, true); // slot_size_bytes lo
+    dv.setUint32(32, 16640, true); // total_bytes lo
+    dv.setUint32(40, 2, true); // latest_slot
+    dv.setUint32(44, 0, true); // overwrite_count
+    dv.setUint32(128, 256, true);
+    dv.setUint32(136, 4352, true);
+    dv.setUint32(144, 8448, true);
+    dv.setUint32(152, 12544, true);
+
+    const parsed = readSensorPoolHeader(pool, 256);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.bufferKind).toBe(5);
+    expect(parsed!.poolId).toBe(7);
+    expect(parsed!.latestSlot).toBe(2);
+    expect(parsed!.slotOffsets).toEqual([256, 4352, 8448, 12544]);
+  });
+});
+
+describe("Transport MessagePort mode", () => {
+  test("connects via MessagePort, dispatches topics/services/publishers, and preserves clean disconnect", () => {
+    const transport = new Transport();
+    const { port1, port2 } = createFakeChannel();
+    const statuses: string[] = [];
+    const sub = transport
+      .getConnectionStatus()
+      .subscribe((s) => statuses.push(s));
+
+    transport.connectMessagePort(port1);
+    expect(transport.isMessagePortMode()).toBe(true);
+
+    const receivedStats: any[] = [];
+    transport.subscribe(
+      new Topic("/world/shapes/stats", (m) => receivedStats.push(m)),
+    );
+
+    // Worker announces ready
+    port2.postMessage({
+      type: "ready",
+      world: "shapes",
+      topics: [
+        { topic: "/world/shapes/stats", msg_type: "gz.msgs.WorldStatistics" },
+      ],
+    });
+
+    expect(transport.getWorld()).toBe("shapes");
+    expect(transport.getAvailableTopics()).toHaveLength(1);
+    expect(statuses).toEqual(["disconnected", "connected", "ready"]);
+
+    // Worker publishes stats
+    port2.postMessage({
+      type: "pub",
+      topic: "/world/shapes/stats",
+      msg_type: "gz.msgs.WorldStatistics",
+      data: { sim_time: 1.5, real_time_factor: 0.98 },
+    });
+    expect(receivedStats).toHaveLength(1);
+    expect(receivedStats[0].real_time_factor).toBeCloseTo(0.98);
+
+    // Advertise + publish & requestService go over port1 -> port2
+    const pub = transport.advertise("/cmd_vel", "gz.msgs.Twist");
+    pub.publish(pub.createMessage({ linear: { x: 0.5 } }));
+    transport.requestService("/world/shapes/control", "gz.msgs.WorldControl", {
+      pause: true,
+    });
+
+    expect(
+      port1.sent.some(
+        (m) => m.type === "pub" && m.topic === "/cmd_vel" && m.data.linear.x === 0.5,
+      ),
+    ).toBe(true);
+    expect(
+      port1.sent.some(
+        (m) =>
+          m.type === "req" &&
+          m.service === "/world/shapes/control" &&
+          m.data.pause === true,
+      ),
+    ).toBe(true);
+
+    transport.disconnect();
+    expect(transport.isMessagePortMode()).toBe(false);
+    expect(transport.getWorld()).toBe("");
+    sub.unsubscribe();
+  });
+});
+
+describe("ServerlessGazebo orchestrator", () => {
+  let container: FakeElement;
+
+  beforeEach(() => {
+    container = new FakeElement();
+    (global as any).document = {
+      getElementById: (id: string) => (id === "gz-scene" ? container : null),
+      createElement: () => new FakeElement(),
+    };
+  });
+
+  afterEach(() => {
+    delete (global as any).document;
+  });
+
+  test("boots Bevy SAB mode + Worker, streams stats/RGB/Depth/Lidar, routes wrenches with zero HTTP calls", async () => {
+    const mockWasm = createMockSabWasm();
+    const { port1, port2 } = createFakeChannel();
+    const workerMessages: any[] = [];
+    let workerTerminated = false;
+
+    const fakeWorker: WorkerLike = {
+      onmessage: null,
+      onerror: null,
+      postMessage: (msg: any) => workerMessages.push(msg),
+      terminate: () => {
+        workerTerminated = true;
+      },
+    };
+
+    const fetchSpy = jest.fn(async (url: any) => ({
+      ok: true,
+      text: async () => `<sdf version="1.9"><world name="shapes"/></sdf>`,
+    }));
+
+    const statsList: any[] = [];
+    const rgbFrames: any[] = [];
+    const depthFrames: any[] = [];
+    const lidarFrames: any[] = [];
+
+    const app = new ServerlessGazebo({
+      elementId: "gz-scene",
+      workerUrl: "/wasm_sim/gz_sim_worker.js",
+      wasmPkgUrl: "/pkg",
+      assetBaseUrl: "http://127.0.0.1:8080",
+      worldName: "shapes",
+      sdfUrl: "/worlds/shapes.sdf",
+      sabControlBytes: 65536,
+      sabSensorPoolBytes: 65536,
+      wasmModuleLoader: async () => mockWasm,
+      workerFactory: () => fakeWorker,
+      channelFactory: () => ({ port1, port2 }),
+      fetchFn: fetchSpy as any,
+      onStats: (s) => statsList.push(s),
+      onRgbFrame: (f) => rgbFrames.push(f),
+      onDepthFrame: (f) => depthFrames.push(f),
+      onLidarFrame: (f) => lidarFrames.push(f),
+    });
+
+    await app.boot();
+
+    // 1. Bevy mounted via start_bevy_v2_sab (NOT start_bevy_v2)
+    expect(mockWasm.start_bevy_v2_sab).toHaveBeenCalledTimes(1);
+    expect(mockWasm.start_bevy_v2).not.toHaveBeenCalled();
+
+    // 2. Worker received init with both SharedArrayBuffers + port2 + SDF XML
+    expect(workerMessages).toHaveLength(1);
+    expect(workerMessages[0].type).toBe("init");
+    expect(workerMessages[0].sabControl).toBe(app.getSabControl());
+    expect(workerMessages[0].sabSensorPool).toBe(app.getSabSensorPool());
+    expect(workerMessages[0].port).toBe(port2);
+    expect(workerMessages[0].sdfXml).toContain('<world name="shapes"');
+
+    // 3. Worker sends ready + stats + RGB + Depth + 3D Lidar frames over MessagePort
+    port2.postMessage({
+      type: "ready",
+      world: "mobile_robot_sensors",
+      topics: [
+        { topic: "/world/mobile_robot_sensors/stats", msg_type: "gz.msgs.WorldStatistics" },
+        { topic: "/rgbd_camera/image", msg_type: "gz.msgs.Image" },
+        { topic: "/rgbd_camera/depth_image", msg_type: "gz.msgs.Image" },
+        { topic: "/lidar/points", msg_type: "gz.msgs.PointCloudPacked" },
+      ],
+    });
+    expect(app.getStatus()).toBe("ready");
+
+    port2.postMessage({
+      type: "pub",
+      topic: "/world/mobile_robot_sensors/stats",
+      msg_type: "gz.msgs.WorldStatistics",
+      data: { sim_time: 2.0, real_time: 2.1, iterations: 500, paused: false, real_time_factor: 0.95 },
+    });
+    port2.postMessage({
+      type: "pub",
+      topic: "/rgbd_camera/image",
+      msg_type: "gz.msgs.Image",
+      data: { width: 2, height: 2, pixel_format: "R8G8B8A8", data: new Uint8Array(16).fill(128) },
+    });
+    port2.postMessage({
+      type: "pub",
+      topic: "/rgbd_camera/depth_image",
+      msg_type: "gz.msgs.Image",
+      data: { width: 2, height: 2, min_depth: 0.1, max_depth: 10, data: new Float32Array([1.2, 2.5, 3.0, 4.0]) },
+    });
+    port2.postMessage({
+      type: "pub",
+      topic: "/lidar/points",
+      msg_type: "gz.msgs.PointCloudPacked",
+      data: { width: 2, height: 1, points: new Float32Array([1, 0, 0.2, 2, 1, 0.3]) },
+    });
+
+    expect(statsList).toHaveLength(1);
+    expect(statsList[0].rtf).toBeCloseTo(0.95);
+    expect(rgbFrames).toHaveLength(1);
+    expect(rgbFrames[0].data[0]).toBe(128);
+    expect(depthFrames).toHaveLength(1);
+    expect(depthFrames[0].data[0]).toBeCloseTo(1.2);
+    expect(lidarFrames).toHaveLength(1);
+    expect(lidarFrames[0].hitCount).toBe(2);
+
+    // 4. Wrenches & world control route over MessagePort (NO HTTP fetch!)
+    const fetchCountBefore = fetchSpy.mock.calls.length;
+    await app.getScene()!.publishWrench({
+      entityId: 9,
+      entityName: "box_link",
+      force: [10, 0, 0],
+    });
+    app.pause();
+    app.sendCmdVel(0.5, -0.2);
+
+    expect(fetchSpy.mock.calls.length).toBe(fetchCountBefore);
+    expect(
+      port1.sent.some(
+        (m) =>
+          m.type === "pub" &&
+          m.topic === "/world/mobile_robot_sensors/wrench" &&
+          m.data.entity_id === 9,
+      ),
+    ).toBe(true);
+    expect(
+      port1.sent.some(
+        (m) =>
+          m.type === "req" &&
+          m.service === "/world/mobile_robot_sensors/control" &&
+          m.data.pause === true,
+      ),
+    ).toBe(true);
+    expect(
+      port1.sent.some(
+        (m) => m.type === "pub" && m.topic === "/cmd_vel" && m.data.linear.x === 0.5,
+      ),
+    ).toBe(true);
+
+    // 5. World switching posts load_world over port1
+    await app.loadWorld("damaged_helmet");
+    expect(
+      port1.sent.some(
+        (m) => m.type === "load_world" && m.worldName === "damaged_helmet",
+      ),
+    ).toBe(true);
+
+    // 6. Clean teardown
+    app.destroy();
+    expect(workerTerminated).toBe(true);
+    expect(app.getStatus()).toBe("disconnected");
+    expect(app.getScene()).toBeNull();
+  });
+
+  test("BevyWasmScene errors clearly if start_bevy_v2_sab is missing in SAB mode", async () => {
+    const wasmWithoutSab = createMockSabWasm();
+    delete wasmWithoutSab.start_bevy_v2_sab;
+    const sabControl = createSabControl(4096);
+    const sabSensorPool = createSabSensorPool(4096);
+
+    const scene = new BevyWasmScene({
+      elementId: "gz-scene",
+      sabControl,
+      sabSensorPool,
+      wasmModuleLoader: async () => wasmWithoutSab,
+    });
+
+    await expect(scene.mount()).rejects.toThrow("start_bevy_v2_sab");
+  });
+});

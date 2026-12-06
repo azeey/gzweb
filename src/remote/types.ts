@@ -57,6 +57,14 @@ export interface BevyWasmExports {
     env_map_url: string,
     quality: string,
   ) => void | Promise<void>;
+  start_bevy_v2_sab?: (
+    canvas_selector: string,
+    sab_control: SharedArrayBuffer,
+    sab_sensor_pool: SharedArrayBuffer,
+    asset_base_url: string,
+    env_map_url: string,
+    quality: string,
+  ) => void | Promise<void>;
   set_quality_tier: (tier: string) => void;
   set_feature: (mask: number, values: number) => void;
   set_exposure_ev: (ev: number) => void;
@@ -202,6 +210,10 @@ export interface BevyWasmSceneConfig {
   container?: HTMLElement;
   /** Wire Protocol v2 WebSocket URL. Defaults to same-origin `/ws/render/v2/default`. */
   remoteRenderUrl?: string;
+  /** Optional SharedArrayBuffer control ring for zero-copy serverless SAB mode (Phase W2/W3). */
+  sabControl?: SharedArrayBuffer;
+  /** Optional SharedArrayBuffer sensor pool for zero-copy serverless SAB mode (Phase W2/W3). */
+  sabSensorPool?: SharedArrayBuffer;
   /** HTTP base URL for `/assets/` and `/api/`. Defaults to `window.location.origin`. */
   assetBaseUrl?: string;
   /** Optional HDR environment map URL or URI. */

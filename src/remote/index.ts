@@ -4,6 +4,48 @@ export {
   parseCameraPoseParam,
 } from "./BevyWasmScene";
 export {
+  MessagePortLike,
+  MessagePortTransport,
+  StatusCallback,
+  TopicCallback,
+  TopicInfo,
+} from "./MessagePortTransport";
+export {
+  createSabControl,
+  createSabSensorPool,
+  initSabControlHeader,
+  isSharedArrayBufferAvailable,
+  readSabControlHeader,
+  readSabRingRecord,
+  readSensorPoolHeader,
+  SAB_BUFFER_KIND,
+  SAB_CONTROL_DEFAULT_BYTES,
+  SAB_HDR_IDX,
+  SAB_HEADER_BYTES,
+  SAB_MAGIC,
+  SAB_MSG_TYPE,
+  SAB_RPC_KIND,
+  SAB_SENSOR_POOL_DEFAULT_BYTES,
+  SAB_VERSION,
+  SAB_WRAP_SENTINEL,
+  SabControlHeaderInfo,
+  SabRingDirection,
+  SabRingRecord,
+  SensorPoolHeaderInfo,
+  writeSabRingRecord,
+} from "./SabRing";
+export {
+  SensorDepthFrame,
+  SensorImageFrame,
+  SensorLidarFrame,
+  SERVERLESS_WORLD_PRESETS,
+  ServerlessGazebo,
+  ServerlessGazeboConfig,
+  ServerlessWorldPreset,
+  WorkerLike,
+  WorldStats,
+} from "./ServerlessGazebo";
+export {
   BevyWasmExports,
   BevyWasmSceneConfig,
   BridgeInfo,

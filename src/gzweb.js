@@ -17,10 +17,17 @@ export { Topic } from "./Topic";
 export { Transport } from "./Transport";
 export {
   BevyWasmScene,
+  createSabControl,
+  createSabSensorPool,
   eulerRpyToQuat,
+  MessagePortTransport,
   ORBIT_MODE,
   parseCameraPoseParam,
   RENDERER_FEATURE,
+  SAB_BUFFER_KIND,
+  SAB_MAGIC,
+  SERVERLESS_WORLD_PRESETS,
+  ServerlessGazebo,
 } from "./remote/index";
 export * from "./Globals";
 

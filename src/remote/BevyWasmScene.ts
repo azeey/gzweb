@@ -266,13 +266,30 @@ export class BevyWasmScene {
       this.wasm = mod;
 
       try {
-        const startRes = mod.start_bevy_v2(
-          `#${canvas.id}`,
-          this.remoteRenderUrl,
-          this.assetBaseUrl,
-          this.envMapUrl,
-          this.initialQuality,
-        );
+        let startRes: void | Promise<void>;
+        if (this.config.sabControl && this.config.sabSensorPool) {
+          if (typeof mod.start_bevy_v2_sab !== "function") {
+            throw new Error(
+              "Bevy Wasm package does not export start_bevy_v2_sab; rebuild bevy_renderer/pkg for Phase W2/W3.",
+            );
+          }
+          startRes = mod.start_bevy_v2_sab(
+            `#${canvas.id}`,
+            this.config.sabControl,
+            this.config.sabSensorPool,
+            this.assetBaseUrl,
+            this.envMapUrl,
+            this.initialQuality,
+          );
+        } else {
+          startRes = mod.start_bevy_v2(
+            `#${canvas.id}`,
+            this.remoteRenderUrl,
+            this.assetBaseUrl,
+            this.envMapUrl,
+            this.initialQuality,
+          );
+        }
         if (startRes && typeof (startRes as Promise<void>).then === "function") {
           await (startRes as Promise<void>).catch((e) => {
             if (!isWinitControlFlowError(e)) {
@@ -725,15 +742,41 @@ export class BevyWasmScene {
     this.config.onWrench?.(payload);
     const world = payload.world || this.worldName || undefined;
 
-    // Optional Gazebo Transport path if connected and configured.
+    // Serverless in-browser MessagePort transport (zero HTTP backend needed).
     const transport = this.config.transport;
     if (
       transport &&
-      typeof transport.requestService === "function" &&
-      typeof transport.getWorld === "function" &&
-      transport.getWorld()
+      typeof transport.isMessagePortMode === "function" &&
+      transport.isMessagePortMode() &&
+      typeof transport.publishObject === "function"
     ) {
-      // Note: gz-sim-websocket-server-system does not implement pub_in; fall through to HTTP bridge.
+      const targetWorld = world || transport.getWorld?.() || "default";
+      const torque = payload.torque ?? [0, 0, 0];
+      transport.publishObject(
+        `/world/${targetWorld}/wrench`,
+        "gz.msgs.EntityWrench",
+        {
+          world: targetWorld,
+          entity_id: payload.entityId,
+          entity_name: payload.entityName ?? "",
+          entity: {
+            id: payload.entityId,
+            name: payload.entityName ?? "",
+          },
+          force: payload.force,
+          torque,
+          wrench: {
+            force: {
+              x: payload.force[0],
+              y: payload.force[1],
+              z: payload.force[2],
+            },
+            torque: { x: torque[0], y: torque[1], z: torque[2] },
+          },
+          persistent: payload.persistent ?? true,
+        },
+      );
+      return true;
     }
 
     const fetchImpl = this.getFetch();
@@ -774,6 +817,35 @@ export class BevyWasmScene {
     entityId?: number,
     entityName?: string,
   ): Promise<boolean> {
+    const transport = this.config.transport;
+    if (
+      transport &&
+      typeof transport.isMessagePortMode === "function" &&
+      transport.isMessagePortMode() &&
+      typeof transport.publishObject === "function"
+    ) {
+      const targetWorld = this.worldName || transport.getWorld?.() || "default";
+      transport.publishObject(
+        `/world/${targetWorld}/wrench`,
+        "gz.msgs.EntityWrench",
+        {
+          world: targetWorld,
+          entity_id: entityId ?? 0,
+          entity_name: entityName ?? "",
+          entity: { id: entityId ?? 0, name: entityName ?? "" },
+          force: [0, 0, 0],
+          torque: [0, 0, 0],
+          wrench: {
+            force: { x: 0, y: 0, z: 0 },
+            torque: { x: 0, y: 0, z: 0 },
+          },
+          persistent: false,
+          clear: true,
+        },
+      );
+      return true;
+    }
+
     const fetchImpl = this.getFetch();
     if (!fetchImpl) {
       return false;
@@ -801,6 +873,31 @@ export class BevyWasmScene {
   }
 
   public async sendWorldControl(cmd: WorldControlCommand): Promise<boolean> {
+    const transport = this.config.transport;
+    if (
+      transport &&
+      typeof transport.isMessagePortMode === "function" &&
+      transport.isMessagePortMode() &&
+      typeof transport.requestService === "function"
+    ) {
+      const targetWorld =
+        cmd.world || this.worldName || transport.getWorld?.() || "default";
+      const data: Record<string, unknown> = {};
+      if (cmd.pause !== undefined) data.pause = cmd.pause;
+      if (cmd.step !== undefined) data.step = cmd.step;
+      if (cmd.multiStep !== undefined) data.multi_step = cmd.multiStep;
+      if (cmd.resetAll !== undefined) {
+        data.reset_all = cmd.resetAll;
+        data.reset = { all: cmd.resetAll };
+      }
+      transport.requestService(
+        `/world/${targetWorld}/control`,
+        "gz.msgs.WorldControl",
+        data,
+      );
+      return true;
+    }
+
     const fetchImpl = this.getFetch();
     if (!fetchImpl) {
       return false;

@@ -1,0 +1,117 @@
+.serverless-dot {
+  background: #10b981;
+  box-shadow: 0 0 10px #10b981;
+}
+
+.serverless-tag {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.35);
+}
+
+.world-select {
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--panel-border);
+  background: rgba(15, 23, 42, 0.85);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+}
+
+.world-select:focus {
+  border-color: var(--accent);
+}
+
+/* Teleop Mini-Pad */
+.teleop-card {
+  border-top: 1px solid var(--panel-border);
+  background: rgba(15, 23, 42, 0.45);
+}
+
+.teleop-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  max-width: 150px;
+  margin: 4px auto 0;
+}
+
+.teleop-btn {
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid var(--panel-border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 12px;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.teleop-btn:hover,
+.teleop-btn:active {
+  background: var(--accent-strong);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.teleop-btn.stop-btn {
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+/* Bottom Sensor Dock */
+.sensor-dock {
+  position: absolute;
+  bottom: 42px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius);
+  z-index: 26;
+  max-width: calc(100vw - 600px);
+}
+
+.sensor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sensor-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sensor-meta {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.sensor-card canvas {
+  width: 220px;
+  height: 146px;
+  border-radius: 6px;
+  border: 1px solid var(--panel-border);
+  background: #060a10;
+  display: block;
+}
+
+@media (max-width: 1320px) {
+  .sensor-card canvas {
+    width: 170px;
+    height: 114px;
+  }
+}

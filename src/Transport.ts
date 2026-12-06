@@ -3,6 +3,10 @@ import { Root, Message, Type, parse } from "protobufjs";
 import { Publisher } from "./Publisher";
 import { Topic } from "./Topic";
 import { Asset, AssetCb, AssetError } from "./Asset";
+import {
+  MessagePortLike,
+  MessagePortTransport,
+} from "./remote/MessagePortTransport";
 
 /**
  * The Transport class is in charge of managing the websocket connection to a
@@ -19,6 +23,16 @@ export class Transport {
    * The Websocket object.
    */
   private ws: WebSocket;
+
+  /**
+   * Optional in-browser MessagePort transport for serverless Wasm mode.
+   */
+  private portTransport: MessagePortTransport | null = null;
+
+  /**
+   * Teardown callbacks registered on portTransport.
+   */
+  private portCleanupFns: Array<() => void> = [];
 
   /**
    * The root namespace should be obtained from the Websocket upon connection.
@@ -83,10 +97,78 @@ export class Transport {
   }
 
   /**
-   * Disconnects from a websocket.
-   * Note: The cleanup should be done in the onclose event of the Websocket.
+   * Connects to an in-browser MessagePort (used by ServerlessGazebo Wasm Worker).
+   * Preserves the full gzweb Transport API (subscribe, advertise, publish,
+   * requestService, getConnectionStatus, sceneInfo$) without a WebSocket server.
+   */
+  public connectMessagePort(port: MessagePortLike): void {
+    this.disconnect();
+
+    const pt = new MessagePortTransport();
+    this.portTransport = pt;
+
+    this.portCleanupFns.push(
+      pt.onStatus((status) => {
+        if (pt.getWorld()) {
+          this.world = pt.getWorld();
+        }
+        this.availableTopics = pt.getAvailableTopics();
+        if (this.status$.getValue() !== status) {
+          this.status$.next(status);
+        }
+      }),
+      pt.onSceneInfo((scene) => {
+        if (pt.getWorld()) {
+          this.world = pt.getWorld();
+        }
+        this.sceneInfo$.next(scene);
+      }),
+      pt.onError((message) => {
+        console.error("MessagePort transport error:", message);
+      }),
+    );
+
+    pt.connect(port);
+  }
+
+  /**
+   * Returns true when this Transport is backed by an in-browser MessagePort.
+   */
+  public isMessagePortMode(): boolean {
+    return this.portTransport !== null;
+  }
+
+  /**
+   * Publishes a structured JS object payload directly over MessagePort transport
+   * (or JSON-serialized over WebSocket if connected to a WS server).
+   */
+  public publishObject(topic: string, msgTypeName: string, data: any): void {
+    if (this.portTransport) {
+      this.portTransport.publishObject(topic, msgTypeName, data);
+      return;
+    }
+    this.publish(topic, msgTypeName, JSON.stringify(data));
+  }
+
+  /**
+   * Disconnects from a websocket or MessagePort.
+   * Note: For websockets, cleanup is done in the onclose event of the Websocket.
    */
   public disconnect(): void {
+    if (this.portTransport) {
+      for (const cleanup of this.portCleanupFns) {
+        cleanup();
+      }
+      this.portCleanupFns = [];
+      this.portTransport.disconnect();
+      this.portTransport = null;
+      this.topicMap.clear();
+      this.availableTopics = [];
+      this.world = "";
+      this.status$.next("disconnected");
+      this.sceneInfo$.next(null);
+    }
+
     if (this.ws) {
       this.ws.close();
     }
@@ -100,6 +182,24 @@ export class Transport {
    * @returns The Publisher instance.
    */
   public advertise(topic: string, msgTypeName: string): Publisher {
+    if (this.portTransport) {
+      const jsonDef = {
+        create: (props: any) => props,
+        encode: (msg: any) => ({
+          finish: () => new TextEncoder().encode(JSON.stringify(msg ?? {})),
+        }),
+      } as unknown as Type;
+
+      return new Publisher(
+        topic,
+        msgTypeName,
+        jsonDef,
+        (t: string, mt: string, msg: string) => {
+          this.publish(t, mt, msg);
+        },
+      );
+    }
+
     this.sendMessage(["adv", topic, msgTypeName, ""]);
 
     const msgDef = this.root!.lookupType(msgTypeName);
@@ -122,6 +222,16 @@ export class Transport {
    * @param msg The message to publish.
    */
   public publish(topic: string, msgTypeName: string, msg: string): void {
+    if (this.portTransport) {
+      let parsed: any = msg;
+      try {
+        parsed = JSON.parse(msg);
+      } catch {
+        // Leave non-JSON payloads as-is.
+      }
+      this.portTransport.publishObject(topic, msgTypeName, parsed);
+      return;
+    }
     this.sendMessage(["pub_in", topic, msgTypeName, msg]);
   }
 
@@ -138,6 +248,11 @@ export class Transport {
     msgTypeName: string,
     msgProperties: { [key: string]: any },
   ): void {
+    if (this.portTransport) {
+      this.portTransport.requestService(topic, msgTypeName, msgProperties);
+      return;
+    }
+
     if (!this.root) {
       console.error(
         "Unable to request service - Message definitions are not ready",
@@ -177,6 +292,11 @@ export class Transport {
   public subscribe(topic: Topic): void {
     this.topicMap.set(topic.name, topic);
 
+    if (this.portTransport) {
+      this.portTransport.subscribe(topic.name, topic.cb);
+      return;
+    }
+
     const publisher = this.availableTopics.filter(
       (pub) => pub["topic"] === topic.name,
     )[0];
@@ -203,6 +323,10 @@ export class Transport {
       }
 
       this.topicMap.delete(name);
+      if (this.portTransport) {
+        this.portTransport.unsubscribe(name);
+        return;
+      }
       this.sendMessage(["unsub", name, "", ""]);
     }
   }
