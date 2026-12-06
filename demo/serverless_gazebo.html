@@ -64,6 +64,7 @@
             <option value="shapes">Shapes (MuJoCo Physics)</option>
             <option value="damaged_helmet">Damaged Helmet (PBR + HDRI)</option>
             <option value="mobile_robot">Mobile Robot (RGB-D + 3D Lidar)</option>
+            <option value="warehouse">Warehouse Intralogistics (487k tris)</option>
           </select>
 
           <div class="meta-pill mono" id="rtf-pill" title="MuJoCo Real-Time Factor & Sim Time">
@@ -121,6 +122,12 @@
           </div>
         </div>
       </header>
+
+      <!-- Non-blocking Asset Streaming Indicator (shown while large worlds load) -->
+      <div id="asset-loading-pill" class="asset-loading-pill glass hidden" role="status">
+        <span class="mini-spinner"></span>
+        <span id="asset-loading-text">Streaming scene meshes…</span>
+      </div>
 
       <!-- Left Panel: Entity Tree & Picked Entity Info -->
       <aside id="entity-panel" class="side-panel left-panel glass">

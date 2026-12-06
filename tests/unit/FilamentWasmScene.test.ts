@@ -5,6 +5,7 @@ import {
   FilamentWasmScene,
   MessagePortLike,
   RENDERER_FEATURE,
+  SERVERLESS_WORLD_PRESETS,
   ServerlessGazebo,
   WorkerLike,
 } from "../../src/remote/index";
@@ -354,6 +355,25 @@ describe("FilamentWasmScene & SceneManager filament-wasm backend", () => {
     expect(
       port1.sent.some(
         (m) => m.type === "load_world" && m.worldName === "damaged_helmet",
+      ),
+    ).toBe(true);
+
+    // Hot-switch to Warehouse Intralogistics preset (487k tris + warehouse_probe.hdr @ 450 lux)
+    expect(SERVERLESS_WORLD_PRESETS.warehouse.worldName).toBe(
+      "warehouse_intralogistics",
+    );
+    expect(SERVERLESS_WORLD_PRESETS.warehouse.hasSensors).toBe(true);
+    expect(SERVERLESS_WORLD_PRESETS.warehouse.hasDiffDrive).toBe(true);
+    await app.loadWorld("warehouse");
+    expect(mockApi.set_env_map).toHaveBeenLastCalledWith(
+      "/assets/resolve?uri=warehouse_probe.hdr",
+    );
+    expect(mockApi.set_ibl_intensity).toHaveBeenLastCalledWith(450);
+    expect(mockApi.set_exposure_ev).toHaveBeenLastCalledWith(9.7);
+    expect(
+      port1.sent.some(
+        (m) =>
+          m.type === "load_world" && m.worldName === "warehouse_intralogistics",
       ),
     ).toBe(true);
 

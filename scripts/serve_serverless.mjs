@@ -104,9 +104,15 @@ function parseArgs(argv) {
     opts.worldsDir = path.join(rotaryExt, "wasm_build/worlds");
   }
 
-  // Collect canonicalized static asset roots.
+  // Collect canonicalized static asset roots (most specific first so model://<name>/<rel>
+  // resolves cleanly in O(1) without basename collisions).
   const candidateRoots = [
     ...opts.assetRoots,
+    path.join(rotaryExt, "warehouse_case_study/study/upgraded_models"),
+    path.join(rotaryExt, "warehouse_case_study/study"),
+    path.join(rotaryExt, "examples/robotics_render_comparison/assets"),
+    path.join(rotaryExt, "examples/robotics_render_comparison"),
+    path.join(rotaryExt, "examples/gltf_showcase/assets"),
     opts.worldsDir,
     rotaryExt,
     path.resolve(GZWEB_ROOT, "../../rotary/install/share/gz"),
@@ -163,7 +169,7 @@ function safeResolveUnder(rootDir, relPath) {
   }
 }
 
-function serveFile(req, res, filePath) {
+function serveFile(req, res, filePath, cacheableAsset = false) {
   let stat;
   try {
     stat = fs.statSync(filePath);
@@ -178,12 +184,23 @@ function serveFile(req, res, filePath) {
     return;
   }
 
-  const ext = path.extname(filePath).toLowerCase();
-  res.writeHead(200, {
-    "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+  const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  const headers = {
+    "Content-Type":
+      MIME_TYPES[path.extname(filePath).toLowerCase()] ||
+      "application/octet-stream",
     "Content-Length": stat.size,
-    "Cache-Control": "no-cache",
-  });
+    ETag: etag,
+    "Cache-Control": cacheableAsset ? "public, max-age=3600" : "no-cache",
+  };
+
+  if (req.headers["if-none-match"] === etag) {
+    res.writeHead(304, { ETag: etag, "Cache-Control": headers["Cache-Control"] });
+    res.end();
+    return;
+  }
+
+  res.writeHead(200, headers);
   if (req.method === "HEAD") {
     res.end();
     return;
@@ -227,10 +244,12 @@ function resolveAssetUri(uri, roots) {
     }
   }
 
-  // 4. Shallow recursive lookup (depth <= 4) for filename match (e.g. DamagedHelmet.glb, *.hdr)
+  // 4. Recursive lookup (depth <= 6), preferring exact relative-path suffix
+  //    matches (e.g. "ur10/meshes/base.glb") before falling back to basename.
+  const normStripped = stripped.split(path.sep).join("/");
   const targetBase = path.basename(stripped);
-  function walk(dir, depth) {
-    if (depth > 4) return null;
+  function walk(dir, depth, matchSuffix) {
+    if (depth > 6) return null;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -238,30 +257,45 @@ function resolveAssetUri(uri, roots) {
       return null;
     }
     for (const ent of entries) {
-      if (ent.name === "target" || ent.name === "node_modules" || ent.name === ".git") {
+      if (
+        ent.name === "target" ||
+        ent.name === "node_modules" ||
+        ent.name === ".git" ||
+        ent.name === "study_bak"
+      ) {
         continue;
       }
       const full = path.join(dir, ent.name);
-      if (ent.isFile() && ent.name === targetBase) {
-        return full;
+      if (ent.isFile()) {
+        if (matchSuffix) {
+          const normFull = full.split(path.sep).join("/");
+          if (normFull.endsWith("/" + normStripped)) {
+            return full;
+          }
+        } else if (ent.name === targetBase) {
+          return full;
+        }
       }
       if (ent.isDirectory()) {
-        const sub = walk(full, depth + 1);
+        const sub = walk(full, depth + 1, matchSuffix);
         if (sub) return sub;
       }
     }
     return null;
   }
 
-  for (let i = 0; i < roots.length; i++) {
-    const hit = walk(roots[i], 0);
-    if (hit) {
-      const real = fs.realpathSync(hit);
-      if (real.startsWith(roots[i] + path.sep)) {
-        return {
-          rootIdx: i,
-          relPath: path.relative(roots[i], real).split(path.sep).join("/"),
-        };
+  for (const matchSuffix of [true, false]) {
+    if (matchSuffix && !normStripped.includes("/")) continue;
+    for (let i = 0; i < roots.length; i++) {
+      const hit = walk(roots[i], 0, matchSuffix);
+      if (hit) {
+        const real = fs.realpathSync(hit);
+        if (real.startsWith(roots[i] + path.sep)) {
+          return {
+            rootIdx: i,
+            relPath: path.relative(roots[i], real).split(path.sep).join("/"),
+          };
+        }
       }
     }
   }
@@ -356,7 +390,7 @@ const server = http.createServer((req, res) => {
       res.end("Forbidden");
       return;
     }
-    serveFile(req, res, filePath);
+    serveFile(req, res, filePath, true);
     return;
   }
 
@@ -367,7 +401,7 @@ const server = http.createServer((req, res) => {
       res.end("Bevy Wasm pkg not found");
       return;
     }
-    serveFile(req, res, filePath);
+    serveFile(req, res, filePath, false);
     return;
   }
 
@@ -378,7 +412,7 @@ const server = http.createServer((req, res) => {
       res.end("Filament Wasm pkg not found");
       return;
     }
-    serveFile(req, res, filePath);
+    serveFile(req, res, filePath, false);
     return;
   }
 
@@ -389,7 +423,7 @@ const server = http.createServer((req, res) => {
       res.end("gz_sim_worker Wasm dist not found");
       return;
     }
-    serveFile(req, res, filePath);
+    serveFile(req, res, filePath, false);
     return;
   }
 
@@ -400,7 +434,7 @@ const server = http.createServer((req, res) => {
       res.end("World SDF not found");
       return;
     }
-    serveFile(req, res, filePath);
+    serveFile(req, res, filePath, false);
     return;
   }
 
@@ -426,7 +460,9 @@ server.listen(opts.port, opts.host, () => {
   console.log(`  Bevy Shapes:        ${base}/demo/serverless_gazebo.html?renderer=bevy&world=shapes`);
   console.log(`  Bevy DamagedHelmet: ${base}/demo/serverless_gazebo.html?renderer=bevy&world=damaged_helmet`);
   console.log(`  Bevy Mobile Robot:  ${base}/demo/serverless_gazebo.html?renderer=bevy&world=mobile_robot`);
+  console.log(`  Bevy Warehouse:     ${base}/demo/serverless_gazebo.html?renderer=bevy&world=warehouse`);
   console.log(`  Filament Shapes:    ${base}/demo/serverless_gazebo.html?renderer=filament&world=shapes`);
   console.log(`  Filament Helmet:    ${base}/demo/serverless_gazebo.html?renderer=filament&world=damaged_helmet`);
   console.log(`  Filament Robot:     ${base}/demo/serverless_gazebo.html?renderer=filament&world=mobile_robot`);
+  console.log(`  Filament Warehouse: ${base}/demo/serverless_gazebo.html?renderer=filament&world=warehouse`);
 });

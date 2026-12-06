@@ -25,7 +25,10 @@ function parseQueryConfig() {
       ? rawWorld
       : rawWorld === "mobile_robot_sensors"
         ? "mobile_robot"
-        : "shapes";
+        : rawWorld === "warehouse_intralogistics" ||
+            rawWorld === "01_warehouse_intralogistics"
+          ? "warehouse"
+          : "shapes";
   const preset = SERVERLESS_WORLD_PRESETS[presetKey];
 
   const rawQuality = (params.get("quality") || "medium").toLowerCase();
@@ -65,6 +68,8 @@ const el = {
   brandTag: document.getElementById("brand-tag"),
   lidarTitle: document.getElementById("lidar-title"),
   hintEngine: document.getElementById("hint-engine"),
+  assetLoadingPill: document.getElementById("asset-loading-pill"),
+  assetLoadingText: document.getElementById("asset-loading-text"),
   rendererButtons: Array.from(
     document.querySelectorAll("#renderer-switcher .seg-btn"),
   ),
@@ -165,7 +170,53 @@ let cachedEntities = [];
 let lastEntityDigest = "";
 let selectedEntityId = null;
 let isSliderDragging = false;
+let activeWorldKey = cfg.presetKey;
+let streamingSinceMs = 0;
+let lastObservedMeshes = 0;
+let lastMeshChangeMs = 0;
 const sensorCounts = { rgb: 0, depth: 0, lidar: 0 };
+
+function beginAssetStreamingBanner(worldKey) {
+  activeWorldKey = worldKey;
+  lastObservedMeshes = 0;
+  streamingSinceMs = Date.now();
+  lastMeshChangeMs = streamingSinceMs;
+  if (el.assetLoadingPill && el.assetLoadingText) {
+    const isHeavy = worldKey === "warehouse" || worldKey === "damaged_helmet";
+    if (isHeavy) {
+      const label =
+        worldKey === "warehouse"
+          ? "Streaming Warehouse PBR meshes & HDRI…"
+          : "Streaming DamagedHelmet PBR glTF & HDRI…";
+      el.assetLoadingText.textContent = label;
+      el.assetLoadingPill.classList.remove("hidden");
+    } else {
+      el.assetLoadingPill.classList.add("hidden");
+    }
+  }
+}
+
+function updateAssetStreamingBanner(stats) {
+  if (!el.assetLoadingPill || el.assetLoadingPill.classList.contains("hidden")) {
+    return;
+  }
+  const now = Date.now();
+  const meshes = stats ? stats.meshCount || 0 : 0;
+  const visuals = stats ? stats.visualCount || 0 : 0;
+  if (meshes !== lastObservedMeshes) {
+    lastObservedMeshes = meshes;
+    lastMeshChangeMs = now;
+  }
+  if (meshes > 0 && el.assetLoadingText) {
+    el.assetLoadingText.textContent = `Loading ${activeWorldKey} assets… (${visuals} visuals, ${meshes} meshes)`;
+  }
+  const stableMs = now - lastMeshChangeMs;
+  const elapsedMs = now - streamingSinceMs;
+  const minMeshes = activeWorldKey === "warehouse" ? 20 : 1;
+  if ((meshes >= minMeshes && stableMs >= 1500) || elapsedMs >= 20000) {
+    el.assetLoadingPill.classList.add("hidden");
+  }
+}
 
 function setConnPill(state, label) {
   el.connPill.classList.remove("connected", "error");
@@ -518,6 +569,12 @@ const app = new ServerlessGazebo({
     el.dragForceVal.textContent = `${mag.toFixed(1)} N [${formatVec3(state.force)}]`;
     el.dragReadout.classList.remove("hidden");
   },
+  onTopics: (topics) => {
+    const hasCmdVel = topics.some((t) => t.topic && t.topic.includes("cmd_vel"));
+    if (hasCmdVel) {
+      el.teleopSection.classList.remove("hidden");
+    }
+  },
   onStats: (st) => {
     const rtfPct = `${(st.rtf * 100).toFixed(1)}%`;
     el.valRtf.textContent = rtfPct;
@@ -606,6 +663,7 @@ function syncStatsHud() {
     if (st.width > 0 && st.height > 0) {
       el.statRes.textContent = `${st.width}×${st.height}`;
     }
+    updateAssetStreamingBanner(st);
   }
   const hdr = app.getSabHeader();
   if (hdr) {
@@ -645,6 +703,7 @@ el.rendererButtons.forEach((btn) => {
 el.worldSelect.addEventListener("change", () => {
   const key = el.worldSelect.value;
   updateWorldUi(key);
+  beginAssetStreamingBanner(key);
   lastEntityDigest = "";
   void app.loadWorld(key);
 });
@@ -775,6 +834,7 @@ async function boot() {
   }
 
   try {
+    beginAssetStreamingBanner(cfg.presetKey);
     await app.boot();
     syncSettingsHud();
     syncStatsHud();
@@ -807,6 +867,7 @@ window.__gzServerlessDemo = {
     if (w in SERVERLESS_WORLD_PRESETS) {
       el.worldSelect.value = w;
       updateWorldUi(w);
+      beginAssetStreamingBanner(w);
     }
     return app.loadWorld(w);
   },

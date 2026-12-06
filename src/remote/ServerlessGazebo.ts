@@ -80,6 +80,18 @@ export const SERVERLESS_WORLD_PRESETS: Record<string, ServerlessWorldPreset> = {
     hasSensors: true,
     hasDiffDrive: true,
   },
+  warehouse: {
+    id: "warehouse",
+    label: "Warehouse Intralogistics (487k tris)",
+    worldName: "warehouse_intralogistics",
+    sdfUrl: "/worlds/warehouse_intralogistics.sdf",
+    envMapUrl: "/assets/resolve?uri=warehouse_probe.hdr",
+    cameraPose: "7.4 -9.2 4.55 0.0 0.21 2.22",
+    iblIntensity: 450,
+    exposureEv: 9.7,
+    hasSensors: true,
+    hasDiffDrive: true,
+  },
 };
 
 export interface WorldStats {
