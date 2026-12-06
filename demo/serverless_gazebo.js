@@ -13,6 +13,12 @@ function parseFiniteFloat(raw) {
 
 function parseQueryConfig() {
   const params = new URLSearchParams(window.location.search);
+  const rawRenderer = (params.get("renderer") || "bevy").toLowerCase();
+  const renderer =
+    rawRenderer === "filament" || rawRenderer === "filament-wasm"
+      ? "filament"
+      : "bevy";
+
   const rawWorld = (params.get("world") || "shapes").toLowerCase();
   const presetKey =
     rawWorld in SERVERLESS_WORLD_PRESETS
@@ -28,11 +34,13 @@ function parseQueryConfig() {
     : "medium";
 
   return {
+    renderer,
     presetKey,
     preset,
     quality,
     workerUrl: params.get("worker") || "/wasm_sim/gz_sim_worker.js",
     wasmPkgUrl: params.get("pkg") || "/pkg",
+    filamentPkgUrl: params.get("filament_pkg") || "/filament_pkg",
     assetBaseUrl: params.get("assets") || window.location.origin,
     envMapUrl: params.get("env") ?? preset.envMapUrl ?? "",
     sdfUrl: params.get("sdf") || preset.sdfUrl,
@@ -53,6 +61,13 @@ const el = {
   statusSpinner: document.getElementById("status-spinner"),
   statusTitle: document.getElementById("status-title"),
   statusDetail: document.getElementById("status-detail"),
+  brandDot: document.getElementById("brand-dot"),
+  brandTag: document.getElementById("brand-tag"),
+  lidarTitle: document.getElementById("lidar-title"),
+  hintEngine: document.getElementById("hint-engine"),
+  rendererButtons: Array.from(
+    document.querySelectorAll("#renderer-switcher .seg-btn"),
+  ),
   worldSelect: document.getElementById("world-select"),
   valRtf: document.getElementById("val-rtf"),
   valSimTime: document.getElementById("val-sim-time"),
@@ -75,7 +90,9 @@ const el = {
   dragReadout: document.getElementById("drag-readout"),
   dragForceVal: document.getElementById("drag-force-val"),
   tierButtons: Array.from(document.querySelectorAll(".tier-btn")),
-  modeButtons: Array.from(document.querySelectorAll(".seg-btn")),
+  modeButtons: Array.from(
+    document.querySelectorAll(".topbar-center .seg-btn[data-mode]"),
+  ),
   teleopButtons: Array.from(document.querySelectorAll(".teleop-btn")),
   featIbl: document.getElementById("feat-ibl"),
   featShadows: document.getElementById("feat-shadows"),
@@ -116,6 +133,33 @@ el.worldSelect.value = cfg.presetKey;
 el.tierButtons.forEach((btn) => {
   btn.classList.toggle("active", btn.dataset.tier === cfg.quality);
 });
+el.rendererButtons.forEach((btn) => {
+  btn.classList.toggle("active", btn.dataset.renderer === cfg.renderer);
+});
+
+const isFilament = cfg.renderer === "filament";
+document.title = isFilament
+  ? "Serverless In-Browser Gazebo (MuJoCo + Filament WebGL2 Wasm)"
+  : "Serverless In-Browser Gazebo (MuJoCo + Bevy 0.20 WebGPU Wasm)";
+if (el.brandDot) el.brandDot.classList.toggle("filament-mode", isFilament);
+if (el.brandTag) {
+  el.brandTag.classList.toggle("filament-mode", isFilament);
+  el.brandTag.textContent = "Serverless MuJoCo";
+}
+if (el.lidarTitle) {
+  el.lidarTitle.textContent = isFilament
+    ? "Filament BVH 3D Lidar (BEV)"
+    : "WebGPU BVH 3D Lidar (BEV)";
+}
+if (el.hintEngine) {
+  el.hintEngine.innerHTML = isFilament
+    ? "<strong>Zero Server</strong> 100% In-Browser MuJoCo + Filament WebGL2"
+    : "<strong>Zero Server</strong> 100% In-Browser MuJoCo + Bevy WebGPU";
+}
+if (el.statusTitle && isFilament) {
+  el.statusTitle.textContent =
+    "Booting Serverless Gazebo (MuJoCo + Filament WebGL2)…";
+}
 
 let cachedEntities = [];
 let lastEntityDigest = "";
@@ -437,9 +481,11 @@ function renderEntityTree(entities, force = false) {
 // ---------------------------------------------------------------------------
 
 const app = new ServerlessGazebo({
+  renderer: cfg.renderer,
   elementId: "gz-scene",
   workerUrl: cfg.workerUrl,
   wasmPkgUrl: cfg.wasmPkgUrl,
+  filamentPkgUrl: cfg.filamentPkgUrl,
   assetBaseUrl: cfg.assetBaseUrl,
   envMapUrl: cfg.envMapUrl,
   quality: cfg.quality,
@@ -576,6 +622,24 @@ function setActiveMode(mode) {
 
 el.modeButtons.forEach((btn) => {
   btn.addEventListener("click", () => setActiveMode(btn.dataset.mode));
+});
+
+function switchRenderer(nextRenderer) {
+  const target = nextRenderer === "filament" ? "filament" : "bevy";
+  if (target === cfg.renderer) return;
+  app.destroy();
+  const nextUrl = new URL(window.location.href);
+  nextUrl.searchParams.set("renderer", target);
+  nextUrl.searchParams.set("world", el.worldSelect.value || cfg.presetKey);
+  const activeTier = el.tierButtons.find((b) => b.classList.contains("active"));
+  if (activeTier && activeTier.dataset.tier) {
+    nextUrl.searchParams.set("quality", activeTier.dataset.tier);
+  }
+  window.location.assign(nextUrl.toString());
+}
+
+el.rendererButtons.forEach((btn) => {
+  btn.addEventListener("click", () => switchRenderer(btn.dataset.renderer));
 });
 
 el.worldSelect.addEventListener("change", () => {
@@ -733,8 +797,10 @@ async function boot() {
 }
 
 window.__gzServerlessDemo = {
+  renderer: cfg.renderer,
   config: cfg,
   app,
+  switchRenderer,
   getScene: () => app.getScene(),
   getTransport: () => app.getTransport(),
   loadWorld: (w) => {
@@ -746,6 +812,7 @@ window.__gzServerlessDemo = {
   },
   setMode: setActiveMode,
   getStats: () => app.getScene()?.getLiveStats() ?? null,
+  getSensorStats: () => app.getSensorStats(),
   getWorldStats: () => app.getLatestStats(),
   getSettings: () => app.getScene()?.getRendererSettings() ?? null,
   getEntities: () => app.getScene()?.getSceneEntities() ?? [],

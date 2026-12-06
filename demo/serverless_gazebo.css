@@ -3,10 +3,72 @@
   box-shadow: 0 0 10px #10b981;
 }
 
+.serverless-dot.filament-mode {
+  background: #f59e0b;
+  box-shadow: 0 0 10px #f59e0b;
+}
+
 .serverless-tag {
   background: rgba(16, 185, 129, 0.18);
   color: #34d399;
   border-color: rgba(52, 211, 153, 0.35);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.serverless-tag.filament-mode {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
+.topbar .brand,
+.topbar .meta-pill,
+.topbar .conn-pill,
+.topbar .seg-btn,
+.topbar .text-btn,
+.topbar .world-select {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.renderer-switcher .seg-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.renderer-switcher .seg-btn.active[data-renderer="filament"] {
+  background: #d97706;
+  color: #fff;
+}
+
+@media (max-width: 1440px) {
+  .topbar {
+    gap: 6px;
+    padding: 0 9px;
+  }
+  .topbar-left,
+  .topbar-center,
+  .topbar-right {
+    gap: 5px;
+  }
+  .seg-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+  .text-btn {
+    padding: 4px 7px;
+    font-size: 11px;
+  }
+  .meta-pill,
+  .world-select {
+    font-size: 11px;
+    padding: 4px 7px;
+  }
+  .conn-pill {
+    padding: 4px 8px;
+    font-size: 10px;
+  }
 }
 
 .world-select {

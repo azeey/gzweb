@@ -7,8 +7,9 @@
  *
  * Usage:
  *   node scripts/serve_serverless.mjs [--port 8080] [--host 127.0.0.1] \
- *     [--pkg-dir <bevy_renderer/pkg>] [--wasm-sim-dir <wasm_build/dist>] \
- *     [--worlds-dir <wasm_build/worlds>] [--asset-root <dir>]...
+ *     [--pkg-dir <bevy_renderer/pkg>] [--filament-pkg-dir <filament_renderer/wasm_dist>] \
+ *     [--wasm-sim-dir <wasm_build/dist>] [--worlds-dir <wasm_build/worlds>] \
+ *     [--asset-root <dir>]...
  */
 
 import http from "node:http";
@@ -51,6 +52,7 @@ function parseArgs(argv) {
     host: "127.0.0.1",
     port: 8080,
     pkgDir: process.env.GZ_BEVY_PKG_DIR || "",
+    filamentPkgDir: process.env.GZ_FILAMENT_PKG_DIR || "",
     wasmSimDir: process.env.GZ_WASM_SIM_DIR || "",
     worldsDir: process.env.GZ_WASM_WORLDS_DIR || "",
     assetRoots: [],
@@ -64,6 +66,8 @@ function parseArgs(argv) {
       opts.host = argv[++i];
     } else if (a === "--pkg-dir" && argv[i + 1]) {
       opts.pkgDir = argv[++i];
+    } else if (a === "--filament-pkg-dir" && argv[i + 1]) {
+      opts.filamentPkgDir = argv[++i];
     } else if (a === "--wasm-sim-dir" && argv[i + 1]) {
       opts.wasmSimDir = argv[++i];
     } else if (a === "--worlds-dir" && argv[i + 1]) {
@@ -80,6 +84,12 @@ function parseArgs(argv) {
   );
   if (!opts.pkgDir && fs.existsSync(path.join(rotaryExt, "bevy_renderer/pkg"))) {
     opts.pkgDir = path.join(rotaryExt, "bevy_renderer/pkg");
+  }
+  if (
+    !opts.filamentPkgDir &&
+    fs.existsSync(path.join(rotaryExt, "filament_renderer/wasm_dist"))
+  ) {
+    opts.filamentPkgDir = path.join(rotaryExt, "filament_renderer/wasm_dist");
   }
   if (
     !opts.wasmSimDir &&
@@ -361,6 +371,17 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (pathname.startsWith("/filament_pkg/")) {
+    const filePath = safeResolveUnder(opts.filamentPkgDir, pathname.slice(14));
+    if (!filePath) {
+      res.writeHead(opts.filamentPkgDir ? 404 : 503);
+      res.end("Filament Wasm pkg not found");
+      return;
+    }
+    serveFile(req, res, filePath);
+    return;
+  }
+
   if (pathname.startsWith("/wasm_sim/")) {
     const filePath = safeResolveUnder(opts.wasmSimDir, pathname.slice(10));
     if (!filePath) {
@@ -395,13 +416,17 @@ const server = http.createServer((req, res) => {
 server.listen(opts.port, opts.host, () => {
   const base = `http://${opts.host}:${opts.port}`;
   console.log(`Serverless Gazebo static COOP/COEP server listening on ${base}`);
-  console.log(`  gzweb root:    ${GZWEB_ROOT}`);
-  console.log(`  /pkg/:         ${opts.pkgDir || "(not found)"}`);
-  console.log(`  /wasm_sim/:    ${opts.wasmSimDir || "(not found)"}`);
-  console.log(`  /worlds/:      ${opts.worldsDir || "(not found)"}`);
-  console.log(`  asset roots:   ${opts.canonicalAssetRoots.length}`);
+  console.log(`  gzweb root:     ${GZWEB_ROOT}`);
+  console.log(`  /pkg/:          ${opts.pkgDir || "(not found)"}`);
+  console.log(`  /filament_pkg/: ${opts.filamentPkgDir || "(not found)"}`);
+  console.log(`  /wasm_sim/:     ${opts.wasmSimDir || "(not found)"}`);
+  console.log(`  /worlds/:       ${opts.worldsDir || "(not found)"}`);
+  console.log(`  asset roots:    ${opts.canonicalAssetRoots.length}`);
   console.log("");
-  console.log(`  Shapes:        ${base}/demo/serverless_gazebo.html?world=shapes`);
-  console.log(`  DamagedHelmet: ${base}/demo/serverless_gazebo.html?world=damaged_helmet`);
-  console.log(`  Mobile Robot:  ${base}/demo/serverless_gazebo.html?world=mobile_robot`);
+  console.log(`  Bevy Shapes:        ${base}/demo/serverless_gazebo.html?renderer=bevy&world=shapes`);
+  console.log(`  Bevy DamagedHelmet: ${base}/demo/serverless_gazebo.html?renderer=bevy&world=damaged_helmet`);
+  console.log(`  Bevy Mobile Robot:  ${base}/demo/serverless_gazebo.html?renderer=bevy&world=mobile_robot`);
+  console.log(`  Filament Shapes:    ${base}/demo/serverless_gazebo.html?renderer=filament&world=shapes`);
+  console.log(`  Filament Helmet:    ${base}/demo/serverless_gazebo.html?renderer=filament&world=damaged_helmet`);
+  console.log(`  Filament Robot:     ${base}/demo/serverless_gazebo.html?renderer=filament&world=mobile_robot`);
 });

@@ -20,6 +20,7 @@ export {
   createSabControl,
   createSabSensorPool,
   eulerRpyToQuat,
+  FilamentWasmScene,
   MessagePortTransport,
   ORBIT_MODE,
   parseCameraPoseParam,

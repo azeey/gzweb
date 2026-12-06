@@ -1,5 +1,10 @@
 /**
- * Quality tiers supported by the Bevy 0.20 Wire Protocol v2 renderer.
+ * Supported in-browser Wasm remote rendering engines.
+ */
+export type RemoteRendererKind = "bevy" | "filament";
+
+/**
+ * Quality tiers supported by Wire Protocol v2 Wasm renderers (Bevy & Filament).
  */
 export type QualityTier = "low" | "medium" | "high" | "ultra";
 
@@ -46,11 +51,12 @@ export type PoseTuple = [
 ];
 
 /**
- * Exact `#[wasm_bindgen]` API exported by `bevy_renderer/pkg/gz_bevy_renderer.js`.
+ * Shared JS/Wasm API exported by `bevy_renderer/pkg/gz_bevy_renderer.js`
+ * and `filament_renderer/wasm_dist/gz_filament_renderer.js`.
  */
 export interface BevyWasmExports {
-  default: (moduleOrPath?: unknown) => Promise<unknown>;
-  start_bevy_v2: (
+  default?: (moduleOrOptions?: any) => Promise<any>;
+  start_bevy_v2?: (
     canvas_selector: string,
     ws_url: string,
     asset_base_url: string,
@@ -65,6 +71,22 @@ export interface BevyWasmExports {
     env_map_url: string,
     quality: string,
   ) => void | Promise<void>;
+  start_filament_v2?: (
+    canvas_selector: string,
+    ws_url: string,
+    asset_base_url: string,
+    env_map_url: string,
+    quality: string,
+  ) => void | Promise<void>;
+  start_filament_v2_sab?: (
+    canvas_selector: string,
+    sab_control: SharedArrayBuffer,
+    sab_sensor_pool: SharedArrayBuffer,
+    asset_base_url: string,
+    env_map_url: string,
+    quality: string,
+  ) => void | Promise<void>;
+  set_env_map?: (url: string) => void;
   set_quality_tier: (tier: string) => void;
   set_feature: (mask: number, values: number) => void;
   set_exposure_ev: (ev: number) => void;
@@ -95,6 +117,7 @@ export interface BevyWasmExports {
   ray_pick: (u: number, v: number) => string;
   get_renderer_settings_json: () => string;
   get_live_stats_json: () => string;
+  get_sensor_stats_json?: () => string;
   get_scene_entities_json?: () => string;
   get_camera_pose_json?: () => string;
   unproject_drag_point?: (
@@ -106,6 +129,8 @@ export interface BevyWasmExports {
   ) => string;
   set_viewport_size?: (width: number, height: number) => void;
 }
+
+export type RemoteWasmExports = BevyWasmExports;
 
 export interface RendererSettings {
   backend: string;
@@ -204,7 +229,9 @@ export interface WorldControlCommand {
 }
 
 export interface BevyWasmSceneConfig {
-  /** ID of the HTML element hosting the Bevy WebGPU canvas. Defaults to "gz-scene". */
+  /** Which Wasm rendering engine to load ("bevy" WebGPU or "filament" WebGL2). Defaults to "bevy". */
+  renderer?: RemoteRendererKind;
+  /** ID of the HTML element hosting the WebGPU/WebGL2 canvas. Defaults to "gz-scene". */
   elementId?: string;
   /** Direct HTMLElement container (takes precedence over elementId). */
   container?: HTMLElement;
@@ -218,8 +245,10 @@ export interface BevyWasmSceneConfig {
   assetBaseUrl?: string;
   /** Optional HDR environment map URL or URI. */
   envMapUrl?: string;
-  /** URL directory containing `gz_bevy_renderer.js` & `.wasm`. Defaults to `"/pkg"`. */
+  /** URL directory containing the Wasm JS/Wasm artifacts. Defaults to `"/pkg"` (bevy) or `"/filament_pkg"` (filament). */
   wasmPkgUrl?: string;
+  /** Optional JS entrypoint filename inside `wasmPkgUrl`. Defaults to `gz_bevy_renderer.js` or `gz_filament_renderer.js`. */
+  wasmModuleName?: string;
   /** Initial quality tier. Defaults to `"medium"`. */
   quality?: QualityTier;
   /** Optional world name for wrench and world control APIs. */
@@ -254,3 +283,5 @@ export interface BevyWasmSceneConfig {
     force?: Vec3Tuple;
   }) => void;
 }
+
+export type RemoteWasmSceneConfig = BevyWasmSceneConfig;

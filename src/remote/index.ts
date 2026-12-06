@@ -3,6 +3,7 @@ export {
   eulerRpyToQuat,
   parseCameraPoseParam,
 } from "./BevyWasmScene";
+export { FilamentWasmScene } from "./FilamentWasmScene";
 export {
   MessagePortLike,
   MessagePortTransport,
@@ -57,6 +58,9 @@ export {
   QualityTier,
   QuatTuple,
   RayPickResult,
+  RemoteRendererKind,
+  RemoteWasmExports,
+  RemoteWasmSceneConfig,
   RENDERER_FEATURE,
   RendererSettings,
   SceneEntityInfo,

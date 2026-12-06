@@ -10,6 +10,7 @@ import {
   QualityTier,
   QuatTuple,
   RayPickResult,
+  RemoteRendererKind,
   RENDERER_FEATURE,
   RendererSettings,
   SceneEntityInfo,
@@ -174,11 +175,13 @@ interface ActivePointerState {
  */
 export class BevyWasmScene {
   private readonly config: BevyWasmSceneConfig;
+  private readonly rendererKind: RemoteRendererKind;
   private readonly elementId: string;
   private readonly remoteRenderUrl: string;
   private readonly assetBaseUrl: string;
   private readonly envMapUrl: string;
   private readonly wasmPkgUrl: string;
+  private readonly wasmModuleName: string;
   private readonly initialQuality: QualityTier;
   private readonly dragStiffness: number;
   private readonly maxDragForce: number;
@@ -208,13 +211,21 @@ export class BevyWasmScene {
 
   constructor(config: BevyWasmSceneConfig = {}) {
     this.config = config;
+    this.rendererKind = config.renderer === "filament" ? "filament" : "bevy";
     this.elementId = config.elementId ?? "gz-scene";
     this.remoteRenderUrl = config.remoteRenderUrl ?? defaultWsUrl();
     this.assetBaseUrl = stripTrailingSlash(
       config.assetBaseUrl ?? defaultAssetBaseUrl(),
     );
     this.envMapUrl = config.envMapUrl ?? "";
-    this.wasmPkgUrl = stripTrailingSlash(config.wasmPkgUrl ?? "/pkg");
+    const defaultPkg =
+      this.rendererKind === "filament" ? "/filament_pkg" : "/pkg";
+    this.wasmPkgUrl = stripTrailingSlash(config.wasmPkgUrl ?? defaultPkg);
+    this.wasmModuleName =
+      config.wasmModuleName ??
+      (this.rendererKind === "filament"
+        ? "gz_filament_renderer.js"
+        : "gz_bevy_renderer.js");
     this.initialQuality = config.quality ?? "medium";
     this.worldName = config.worldName ?? "";
     this.dragStiffness = config.dragStiffness ?? 40.0;
@@ -223,8 +234,9 @@ export class BevyWasmScene {
   }
 
   /**
-   * Mounts the `<canvas>`, dynamically loads `gz_bevy_renderer.js`, and starts
-   * the Bevy WebGPU Wasm runtime.
+   * Mounts the `<canvas>`, dynamically loads the Wasm ES module
+   * (`gz_bevy_renderer.js` or `gz_filament_renderer.js`), and starts the
+   * WebGPU/WebGL2 Wasm runtime.
    */
   public async mount(): Promise<void> {
     if (this.mounted) {
@@ -249,7 +261,7 @@ export class BevyWasmScene {
     this.attachResizeObserver(container, canvas);
     this.attachInputListeners(canvas);
 
-    const moduleUrl = `${this.wasmPkgUrl}/gz_bevy_renderer.js`;
+    const moduleUrl = `${this.wasmPkgUrl}/${this.wasmModuleName}`;
     const loader = this.config.wasmModuleLoader ?? defaultDynamicImport;
 
     try {
@@ -257,32 +269,90 @@ export class BevyWasmScene {
       if (this.disposed) {
         return;
       }
-      if (typeof mod.default === "function") {
+
+      let api: BevyWasmExports = mod;
+      if (this.rendererKind === "filament") {
+        // Support both wasm-pack-style wrapper modules (start_filament_v2_sab
+        // directly on `mod`) and raw Emscripten `-sMODULARIZE=1 -sEXPORT_ES6=1`
+        // factories (`await mod.default({ canvas, locateFile })` -> instance).
+        const hasNamedEntry =
+          typeof mod.start_filament_v2_sab === "function" ||
+          typeof mod.start_filament_v2 === "function";
+        if (typeof mod.default === "function") {
+          const pkgBase = this.wasmPkgUrl;
+          const inst = await mod.default({
+            canvas,
+            locateFile: (file: string) => `${pkgBase}/${file}`,
+          });
+          if (!hasNamedEntry && inst && typeof inst === "object") {
+            api = inst as BevyWasmExports;
+          }
+        }
+      } else if (typeof mod.default === "function") {
+        // wasm-pack --target web init takes no arguments (or a wasm URL).
         await mod.default();
       }
+
       if (this.disposed) {
         return;
       }
-      this.wasm = mod;
+      this.wasm = api;
 
       try {
         let startRes: void | Promise<void>;
-        if (this.config.sabControl && this.config.sabSensorPool) {
-          if (typeof mod.start_bevy_v2_sab !== "function") {
+        const useSab = Boolean(
+          this.config.sabControl && this.config.sabSensorPool,
+        );
+        if (this.rendererKind === "filament") {
+          if (useSab) {
+            if (typeof api.start_filament_v2_sab !== "function") {
+              throw new Error(
+                "Filament Wasm package does not export start_filament_v2_sab; rebuild filament_renderer/wasm_dist.",
+              );
+            }
+            startRes = api.start_filament_v2_sab(
+              `#${canvas.id}`,
+              this.config.sabControl!,
+              this.config.sabSensorPool!,
+              this.assetBaseUrl,
+              this.envMapUrl,
+              this.initialQuality,
+            );
+          } else {
+            if (typeof api.start_filament_v2 !== "function") {
+              throw new Error(
+                "Filament Wasm package does not export start_filament_v2.",
+              );
+            }
+            startRes = api.start_filament_v2(
+              `#${canvas.id}`,
+              this.remoteRenderUrl,
+              this.assetBaseUrl,
+              this.envMapUrl,
+              this.initialQuality,
+            );
+          }
+        } else if (useSab) {
+          if (typeof api.start_bevy_v2_sab !== "function") {
             throw new Error(
               "Bevy Wasm package does not export start_bevy_v2_sab; rebuild bevy_renderer/pkg for Phase W2/W3.",
             );
           }
-          startRes = mod.start_bevy_v2_sab(
+          startRes = api.start_bevy_v2_sab(
             `#${canvas.id}`,
-            this.config.sabControl,
-            this.config.sabSensorPool,
+            this.config.sabControl!,
+            this.config.sabSensorPool!,
             this.assetBaseUrl,
             this.envMapUrl,
             this.initialQuality,
           );
         } else {
-          startRes = mod.start_bevy_v2(
+          if (typeof api.start_bevy_v2 !== "function") {
+            throw new Error(
+              "Bevy Wasm package does not export start_bevy_v2.",
+            );
+          }
+          startRes = api.start_bevy_v2(
             `#${canvas.id}`,
             this.remoteRenderUrl,
             this.assetBaseUrl,
@@ -312,6 +382,10 @@ export class BevyWasmScene {
       this.config.onError?.(err);
       throw err;
     }
+  }
+
+  public getRendererKind(): RemoteRendererKind {
+    return this.rendererKind;
   }
 
   public getStatus(): string {
@@ -385,6 +459,12 @@ export class BevyWasmScene {
     this.wasm?.set_ibl_intensity(lux);
   }
 
+  public setEnvMap(url: string): void {
+    if (this.wasm && typeof this.wasm.set_env_map === "function") {
+      this.wasm.set_env_map(url);
+    }
+  }
+
   public resetDefaults(): void {
     this.wasm?.reset_defaults();
   }
@@ -398,8 +478,12 @@ export class BevyWasmScene {
       const flags = Number(raw.feature_flags ?? raw.featureFlags ?? 0) >>> 0;
       const supported =
         Number(raw.supported_features ?? raw.supportedFeatures ?? 0) >>> 0;
+      const defaultBackend =
+        this.rendererKind === "filament"
+          ? "Filament (WebGL2)"
+          : "Bevy 0.20 WebGPU";
       return {
-        backend: String(raw.backend ?? "Bevy 0.20 WebGPU"),
+        backend: String(raw.backend ?? defaultBackend),
         tier: normalizeTier(raw.tier),
         tierCode: Number(raw.tier_code ?? raw.tierCode ?? 1),
         featureFlags: flags,
@@ -427,6 +511,10 @@ export class BevyWasmScene {
     }
     try {
       const raw = JSON.parse(this.wasm.get_live_stats_json());
+      const defaultBackend =
+        this.rendererKind === "filament"
+          ? "Filament (WebGL2)"
+          : "Bevy 0.20 WebGPU";
       return {
         fps: Number(raw.fps ?? 0),
         frameMs: Number(raw.frame_ms ?? raw.frameMs ?? 0),
@@ -435,12 +523,23 @@ export class BevyWasmScene {
         lightCount: Number(raw.light_count ?? raw.lights ?? 0),
         nodeCount: Number(raw.node_count ?? raw.nodes ?? 0),
         wsConnected: Boolean(raw.ws_connected ?? raw.wsConnected ?? false),
-        backend: String(raw.backend ?? "Bevy 0.20 WebGPU"),
+        backend: String(raw.backend ?? defaultBackend),
         tier: String(raw.tier ?? this.initialQuality),
         width: Number(raw.width ?? this.canvas?.clientWidth ?? 0),
         height: Number(raw.height ?? this.canvas?.clientHeight ?? 0),
         deltasReceived: Number(raw.deltas_received ?? raw.deltasReceived ?? 0),
       };
+    } catch {
+      return null;
+    }
+  }
+
+  public getSensorStats(): Record<string, any> | null {
+    if (!this.wasm || typeof this.wasm.get_sensor_stats_json !== "function") {
+      return null;
+    }
+    try {
+      return JSON.parse(this.wasm.get_sensor_stats_json());
     } catch {
       return null;
     }
@@ -547,6 +646,20 @@ export class BevyWasmScene {
   public setSize(width: number, height: number): void {
     const w = Math.max(1, Math.round(width));
     const h = Math.max(1, Math.round(height));
+    if (this.rendererKind === "filament" && this.canvas) {
+      const dpr =
+        typeof window !== "undefined" && window.devicePixelRatio
+          ? Math.min(window.devicePixelRatio, 2)
+          : 1;
+      const pw = Math.max(1, Math.round(w * dpr));
+      const ph = Math.max(1, Math.round(h * dpr));
+      this.canvas.width = pw;
+      this.canvas.height = ph;
+      if (this.wasm && typeof this.wasm.set_viewport_size === "function") {
+        this.wasm.set_viewport_size(pw, ph);
+      }
+      return;
+    }
     if (this.wasm && typeof this.wasm.set_viewport_size === "function") {
       this.wasm.set_viewport_size(w, h);
     }
@@ -602,7 +715,7 @@ export class BevyWasmScene {
     try {
       const dataUrl = this.canvas.toDataURL("image/png");
       const link = document.createElement("a");
-      link.download = `${worldName || this.worldName || "gazebo"}_bevy.png`;
+      link.download = `${worldName || this.worldName || "gazebo"}_${this.rendererKind}.png`;
       link.href = dataUrl;
       link.click();
     } catch (e) {
@@ -994,13 +1107,23 @@ export class BevyWasmScene {
 
   private createCanvas(container: HTMLElement): HTMLCanvasElement {
     const canvas = document.createElement("canvas");
-    canvas.id = `gz-bevy-canvas-${nextCanvasUid++}`;
+    canvas.id = `gz-${this.rendererKind}-canvas-${nextCanvasUid++}`;
     canvas.tabIndex = 0;
     canvas.style.width = "100%";
     canvas.style.height = "100%";
     canvas.style.display = "block";
     canvas.style.outline = "none";
     canvas.style.touchAction = "none";
+    if (this.rendererKind === "filament") {
+      const dpr =
+        typeof window !== "undefined" && window.devicePixelRatio
+          ? Math.min(window.devicePixelRatio, 2)
+          : 1;
+      const cw = container.clientWidth || 1280;
+      const ch = container.clientHeight || 720;
+      canvas.width = Math.max(1, Math.round(cw * dpr));
+      canvas.height = Math.max(1, Math.round(ch * dpr));
+    }
     container.appendChild(canvas);
     return canvas;
   }

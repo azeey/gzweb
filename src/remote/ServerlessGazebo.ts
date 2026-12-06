@@ -21,6 +21,7 @@ import {
   PoseTuple,
   QualityTier,
   RayPickResult,
+  RemoteRendererKind,
   Vec3Tuple,
 } from "./types";
 
@@ -126,12 +127,16 @@ export interface SensorLidarFrame {
 }
 
 export interface ServerlessGazeboConfig {
+  /** Rendering engine to mount ("bevy" WebGPU or "filament" WebGL2). Defaults to "bevy". */
+  renderer?: RemoteRendererKind;
   elementId?: string;
   container?: HTMLElement;
   /** URL of the Emscripten gz-sim + MuJoCo Worker entry script. Defaults to `/wasm_sim/gz_sim_worker.js`. */
   workerUrl?: string;
-  /** URL directory of the Bevy WebGPU Wasm pkg. Defaults to `/pkg`. */
+  /** URL directory of the Bevy WebGPU Wasm pkg (or override for selected renderer). Defaults to `/pkg`. */
   wasmPkgUrl?: string;
+  /** URL directory of the Filament WebGL2 Wasm pkg. Defaults to `/filament_pkg`. */
+  filamentPkgUrl?: string;
   /** HTTP origin/base for static assets. Defaults to `window.location.origin`. */
   assetBaseUrl?: string;
   /** Optional HDR environment map URL. */
@@ -231,6 +236,7 @@ function toFloat32Array(raw: any): Float32Array | null {
  */
 export class ServerlessGazebo {
   private readonly config: ServerlessGazeboConfig;
+  private readonly rendererKind: RemoteRendererKind;
   private readonly workerUrl: string;
   private readonly assetBaseUrl: string;
 
@@ -254,6 +260,7 @@ export class ServerlessGazebo {
 
   constructor(config: ServerlessGazeboConfig = {}) {
     this.config = config;
+    this.rendererKind = config.renderer === "filament" ? "filament" : "bevy";
     this.workerUrl = config.workerUrl ?? "/wasm_sim/gz_sim_worker.js";
     this.assetBaseUrl = (config.assetBaseUrl ?? defaultAssetBaseUrl()).replace(
       /\/$/,
@@ -262,6 +269,14 @@ export class ServerlessGazebo {
     this.worldName = config.worldName ?? "shapes";
     this.portTransport = new MessagePortTransport();
     this.externalTransport = config.transport ?? null;
+  }
+
+  public getRendererKind(): RemoteRendererKind {
+    return this.rendererKind;
+  }
+
+  public getSensorStats(): Record<string, any> | null {
+    return this.scene?.getSensorStats() ?? null;
   }
 
   public getStatus(): string {
@@ -340,16 +355,24 @@ export class ServerlessGazebo {
         this.config.sabSensorPoolBytes ?? SAB_SENSOR_POOL_DEFAULT_BYTES,
       );
 
-      // 1. Mount Bevy 0.20 WebGPU Wasm in SAB mode FIRST so it is ready to
-      //    consume sim_to_ren deltas & answer Handshake immediately.
+      // 1. Mount Wasm renderer (Bevy WebGPU or Filament WebGL2) in SAB mode
+      //    FIRST so it is ready to consume sim_to_ren deltas & answer Handshake.
+      const pkgUrl =
+        this.rendererKind === "filament"
+          ? this.config.filamentPkgUrl ??
+            this.config.wasmPkgUrl ??
+            "/filament_pkg"
+          : this.config.wasmPkgUrl ?? "/pkg";
+
       this.scene = new BevyWasmScene({
+        renderer: this.rendererKind,
         elementId: this.config.elementId ?? "gz-scene",
         container: this.config.container,
         sabControl: this.sabControl,
         sabSensorPool: this.sabSensorPool,
         assetBaseUrl: this.assetBaseUrl,
         envMapUrl: this.config.envMapUrl ?? "",
-        wasmPkgUrl: this.config.wasmPkgUrl ?? "/pkg",
+        wasmPkgUrl: pkgUrl,
         quality: this.config.quality ?? "medium",
         worldName: this.worldName,
         transport: this.portTransport,
@@ -504,6 +527,7 @@ export class ServerlessGazebo {
     });
 
     const parsedPose = parseCameraPoseParam(spec.cameraPose);
+    this.scene?.setEnvMap(spec.envMapUrl ?? "");
     this.applyViewOverrides(
       parsedPose,
       spec.iblIntensity ?? null,

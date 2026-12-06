@@ -12,12 +12,13 @@ import {
   BevyWasmScene,
   QualityTier,
   RayPickResult,
+  RemoteRendererKind,
 } from "./remote/index";
 
 /**
  * Rendering backend selection for SceneManager.
  */
-export type SceneBackend = "three" | "bevy-wasm";
+export type SceneBackend = "three" | "bevy-wasm" | "filament-wasm";
 
 /**
  * Interface used to pass arguments to the SceneManager constructor.
@@ -66,15 +67,26 @@ export interface SceneManagerConfig {
 
   /**
    * Rendering backend. Defaults to "three" for 100% backward compatibility.
-   * Set to "bevy-wasm" to mount the Bevy 0.20 WebGPU Wasm remote renderer.
+   * Set to "bevy-wasm" (WebGPU) or "filament-wasm" (WebGL2) to mount a
+   * Wire Protocol v2 Wasm renderer.
    */
   backend?: SceneBackend;
 
   /**
-   * Wire Protocol v2 WebSocket URL for the "bevy-wasm" backend
+   * Wire Protocol v2 WebSocket URL for the Wasm backend
    * (e.g. "ws://127.0.0.1:8080/ws/render/v2/default").
    */
   remoteRenderUrl?: string;
+
+  /**
+   * Optional SharedArrayBuffer control ring for zero-copy serverless SAB mode.
+   */
+  sabControl?: SharedArrayBuffer;
+
+  /**
+   * Optional SharedArrayBuffer sensor pool for zero-copy serverless SAB mode.
+   */
+  sabSensorPool?: SharedArrayBuffer;
 
   /**
    * HTTP base URL for remote `/assets/` and `/api/` endpoints.
@@ -283,7 +295,10 @@ export class SceneManager {
   constructor(config: SceneManagerConfig = {}) {
     this.config = { ...config };
     this.elementId = config.elementId ?? "gz-scene";
-    this.backend = config.backend === "bevy-wasm" ? "bevy-wasm" : "three";
+    this.backend =
+      config.backend === "bevy-wasm" || config.backend === "filament-wasm"
+        ? config.backend
+        : "three";
 
     if (config.audioTopic) {
       this.audioTopic = config.audioTopic;
@@ -299,8 +314,8 @@ export class SceneManager {
       this.enableLights = config.enableLights;
     }
 
-    if (this.backend === "bevy-wasm") {
-      if (config.remoteRenderUrl) {
+    if (this.backend === "bevy-wasm" || this.backend === "filament-wasm") {
+      if (config.remoteRenderUrl || (config.sabControl && config.sabSensorPool)) {
         this.bevyMountPromise = this.connectRemote(config.remoteRenderUrl)
           .then(() => undefined)
           .catch(() => undefined);
@@ -314,21 +329,28 @@ export class SceneManager {
   }
 
   /**
-   * Returns the active rendering backend ("three" or "bevy-wasm").
+   * Returns the active rendering backend ("three", "bevy-wasm", or "filament-wasm").
    */
   public getBackend(): SceneBackend {
     return this.backend;
   }
 
   /**
-   * Returns the active BevyWasmScene instance when running with backend "bevy-wasm".
+   * Returns the active Wasm scene adapter when running with "bevy-wasm" or "filament-wasm".
    */
   public getBevyScene(): BevyWasmScene | null {
     return this.bevyScene;
   }
 
   /**
-   * Waits for an in-flight "bevy-wasm" mount initiated in the constructor or connectRemote().
+   * Returns the active Wasm scene adapter (Bevy WebGPU or Filament WebGL2).
+   */
+  public getRemoteScene(): BevyWasmScene | null {
+    return this.bevyScene;
+  }
+
+  /**
+   * Waits for an in-flight Wasm backend mount initiated in the constructor or connectRemote().
    */
   public async whenReady(): Promise<void> {
     if (this.bevyMountPromise) {
@@ -337,13 +359,20 @@ export class SceneManager {
   }
 
   /**
-   * Connects and mounts the Bevy 0.20 WebGPU Wasm remote renderer backend.
+   * Connects and mounts the Bevy WebGPU or Filament WebGL2 Wasm remote renderer backend.
    * If `fallbackToThree` is enabled and mounting fails, switches back to "three".
    */
   public async connectRemote(
     remoteRenderUrl?: string,
   ): Promise<BevyWasmScene | null> {
     const wsUrl = remoteRenderUrl ?? this.config.remoteRenderUrl;
+    const targetBackend: SceneBackend =
+      this.backend === "filament-wasm" ||
+      this.config.backend === "filament-wasm"
+        ? "filament-wasm"
+        : "bevy-wasm";
+    const rendererKind: RemoteRendererKind =
+      targetBackend === "filament-wasm" ? "filament" : "bevy";
 
     if (this.bevyScene) {
       this.bevyScene.destroy();
@@ -351,8 +380,11 @@ export class SceneManager {
     }
 
     const bevyScene = new BevyWasmScene({
+      renderer: rendererKind,
       elementId: this.elementId,
       remoteRenderUrl: wsUrl,
+      sabControl: this.config.sabControl,
+      sabSensorPool: this.config.sabSensorPool,
       assetBaseUrl: this.config.assetBaseUrl,
       envMapUrl: this.config.envMapUrl,
       wasmPkgUrl: this.config.wasmPkgUrl,
@@ -373,7 +405,7 @@ export class SceneManager {
     });
 
     this.bevyScene = bevyScene;
-    this.backend = "bevy-wasm";
+    this.backend = targetBackend;
 
     try {
       await bevyScene.mount();
@@ -384,7 +416,7 @@ export class SceneManager {
 
       if (this.config.fallbackToThree) {
         console.warn(
-          "Bevy Wasm backend failed to initialize; falling back to Three.js:",
+          `${targetBackend} backend failed to initialize; falling back to Three.js:`,
           err,
         );
         this.backend = "three";
@@ -437,7 +469,7 @@ export class SceneManager {
    * @returns An Observable of a boolean: Whether the connection status is ready or not.
    */
   public getConnectionStatusAsObservable(): Observable<boolean> {
-    if (this.backend === "bevy-wasm") {
+    if (this.backend === "bevy-wasm" || this.backend === "filament-wasm") {
       return this.bevyStatus$.pipe(map((status) => status === "ready"));
     }
     return this.transport
@@ -590,7 +622,7 @@ export class SceneManager {
    * @param key An optional authentication key.
    */
   public connect(url: string, key?: string): void {
-    if (this.backend === "bevy-wasm") {
+    if (this.backend === "bevy-wasm" || this.backend === "filament-wasm") {
       this.bevyMountPromise = this.connectRemote(url)
         .then(() => undefined)
         .catch(() => undefined);

@@ -31,9 +31,33 @@
       <header class="topbar glass">
         <div class="topbar-left">
           <div class="brand">
-            <span class="brand-dot serverless-dot"></span>
+            <span id="brand-dot" class="brand-dot serverless-dot"></span>
             <span class="brand-name">gzweb</span>
-            <span class="brand-tag serverless-tag">Serverless MuJoCo + WebGPU</span>
+            <span id="brand-tag" class="brand-tag serverless-tag">Serverless MuJoCo</span>
+          </div>
+
+          <div
+            id="renderer-switcher"
+            class="segmented renderer-switcher"
+            role="group"
+            aria-label="Rendering engine"
+          >
+            <button
+              id="ren-bevy"
+              class="seg-btn active"
+              data-renderer="bevy"
+              title="Bevy 0.20 WebGPU Wasm renderer"
+            >
+              Bevy WebGPU
+            </button>
+            <button
+              id="ren-filament"
+              class="seg-btn"
+              data-renderer="filament"
+              title="Google Filament WebGL2 Wasm renderer"
+            >
+              Filament WebGL2
+            </button>
           </div>
 
           <select id="world-select" class="world-select" title="Select world">
@@ -295,7 +319,7 @@
 
         <div class="sensor-card">
           <div class="sensor-card-header">
-            <span>WebGPU BVH 3D Lidar (BEV)</span>
+            <span id="lidar-title">WebGPU BVH 3D Lidar (BEV)</span>
             <span class="mono sensor-meta" id="lidar-meta">waiting…</span>
           </div>
           <canvas id="sensor-lidar-canvas" width="240" height="160"></canvas>
@@ -304,7 +328,7 @@
 
       <!-- Bottom Hints Strip -->
       <footer class="hint-bar glass">
-        <span><strong>Zero Server</strong> 100% In-Browser MuJoCo + Bevy WebGPU</span>
+        <span id="hint-engine"><strong>Zero Server</strong> 100% In-Browser MuJoCo + Bevy WebGPU</span>
         <span><strong>Left-Drag</strong> Orbit</span>
         <span><strong>Alt + Drag</strong> MouseDrag Wrench</span>
         <span><strong>W/A/S/D</strong> Drive Robot</span>
