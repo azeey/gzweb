@@ -15,6 +15,13 @@ export { SceneManager, SceneManagerConfig } from "./SceneManager";
 export { SDFParser } from "./SDFParser";
 export { Topic } from "./Topic";
 export { Transport } from "./Transport";
+export {
+  BevyWasmScene,
+  eulerRpyToQuat,
+  ORBIT_MODE,
+  parseCameraPoseParam,
+  RENDERER_FEATURE,
+} from "./remote/index";
 export * from "./Globals";
 
 var gzweb = gzweb || {

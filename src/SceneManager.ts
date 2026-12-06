@@ -4,9 +4,20 @@ import { Publisher } from "./Publisher";
 import { Scene } from "./Scene";
 import { SDFParser } from "./SDFParser";
 import { Shaders } from "./Shaders";
-import { map, Observable, Subscription } from "rxjs";
+import { BehaviorSubject, map, Observable, Subscription } from "rxjs";
 import { Topic } from "./Topic";
 import { Transport } from "./Transport";
+import {
+  BevyWasmExports,
+  BevyWasmScene,
+  QualityTier,
+  RayPickResult,
+} from "./remote/index";
+
+/**
+ * Rendering backend selection for SceneManager.
+ */
+export type SceneBackend = "three" | "bevy-wasm";
 
 /**
  * Interface used to pass arguments to the SceneManager constructor.
@@ -52,6 +63,75 @@ export interface SceneManagerConfig {
    * Whether or not lights in models are visible.
    */
   enableLights?: boolean;
+
+  /**
+   * Rendering backend. Defaults to "three" for 100% backward compatibility.
+   * Set to "bevy-wasm" to mount the Bevy 0.20 WebGPU Wasm remote renderer.
+   */
+  backend?: SceneBackend;
+
+  /**
+   * Wire Protocol v2 WebSocket URL for the "bevy-wasm" backend
+   * (e.g. "ws://127.0.0.1:8080/ws/render/v2/default").
+   */
+  remoteRenderUrl?: string;
+
+  /**
+   * HTTP base URL for remote `/assets/` and `/api/` endpoints.
+   */
+  assetBaseUrl?: string;
+
+  /**
+   * Optional HDR environment map URL or URI for the "bevy-wasm" backend.
+   */
+  envMapUrl?: string;
+
+  /**
+   * Base URL containing the wasm-pack `--target web` output
+   * (`gz_bevy_renderer.js` and `.wasm`). Defaults to `"/pkg"`.
+   */
+  wasmPkgUrl?: string;
+
+  /**
+   * Initial rendering quality tier for the "bevy-wasm" backend.
+   */
+  quality?: QualityTier;
+
+  /**
+   * Optional world name for remote bridge wrench / world control calls.
+   */
+  worldName?: string;
+
+  /**
+   * If true and mounting the "bevy-wasm" backend fails, fall back cleanly to
+   * the default "three" backend.
+   */
+  fallbackToThree?: boolean;
+
+  /**
+   * Optional custom Wasm module loader (for tests or custom bundlers).
+   */
+  wasmModuleLoader?: (moduleUrl: string) => Promise<BevyWasmExports>;
+
+  /**
+   * Optional fetch override (primarily for tests).
+   */
+  fetchFn?: typeof fetch;
+
+  /**
+   * Callback invoked when an entity is selected in the "bevy-wasm" backend.
+   */
+  onSelect?: (pick: RayPickResult | null) => void;
+
+  /**
+   * Callback invoked when backend status changes in the "bevy-wasm" backend.
+   */
+  onStatusChange?: (status: string) => void;
+
+  /**
+   * Callback invoked on initialization or runtime errors in "bevy-wasm".
+   */
+  onError?: (error: Error) => void;
 }
 
 /**
@@ -169,6 +249,31 @@ export class SceneManager {
   private enableLights: boolean = true;
 
   /**
+   * Selected rendering backend ("three" by default, or "bevy-wasm").
+   */
+  private backend: SceneBackend = "three";
+
+  /**
+   * Remote Bevy WebGPU Wasm scene adapter (only populated when backend === "bevy-wasm").
+   */
+  private bevyScene: BevyWasmScene | null = null;
+
+  /**
+   * Saved configuration used for remote Bevy initialization / fallback.
+   */
+  private config: SceneManagerConfig = {};
+
+  /**
+   * Status stream for the "bevy-wasm" backend.
+   */
+  private bevyStatus$ = new BehaviorSubject<string>("disconnected");
+
+  /**
+   * In-flight Bevy Wasm mount promise, if started automatically or via connectRemote.
+   */
+  private bevyMountPromise: Promise<void> | null = null;
+
+  /**
    * Constructor. If a url is specified, then then SceneManager will connect
    * to the specified websocket server. Otherwise, the `connect` function
    * should be called after construction.
@@ -176,7 +281,9 @@ export class SceneManager {
    *
    */
   constructor(config: SceneManagerConfig = {}) {
+    this.config = { ...config };
     this.elementId = config.elementId ?? "gz-scene";
+    this.backend = config.backend === "bevy-wasm" ? "bevy-wasm" : "three";
 
     if (config.audioTopic) {
       this.audioTopic = config.audioTopic;
@@ -188,12 +295,108 @@ export class SceneManager {
       this.msgData = config.msgData;
     }
 
-    if (config.websocketUrl) {
-      this.connect(config.websocketUrl, config.websocketKey);
-    }
-
     if (config.enableLights !== undefined) {
       this.enableLights = config.enableLights;
+    }
+
+    if (this.backend === "bevy-wasm") {
+      if (config.remoteRenderUrl) {
+        this.bevyMountPromise = this.connectRemote(config.remoteRenderUrl)
+          .then(() => undefined)
+          .catch(() => undefined);
+      }
+      if (config.websocketUrl) {
+        this.transport.connect(config.websocketUrl, config.websocketKey);
+      }
+    } else if (config.websocketUrl) {
+      this.connect(config.websocketUrl, config.websocketKey);
+    }
+  }
+
+  /**
+   * Returns the active rendering backend ("three" or "bevy-wasm").
+   */
+  public getBackend(): SceneBackend {
+    return this.backend;
+  }
+
+  /**
+   * Returns the active BevyWasmScene instance when running with backend "bevy-wasm".
+   */
+  public getBevyScene(): BevyWasmScene | null {
+    return this.bevyScene;
+  }
+
+  /**
+   * Waits for an in-flight "bevy-wasm" mount initiated in the constructor or connectRemote().
+   */
+  public async whenReady(): Promise<void> {
+    if (this.bevyMountPromise) {
+      await this.bevyMountPromise;
+    }
+  }
+
+  /**
+   * Connects and mounts the Bevy 0.20 WebGPU Wasm remote renderer backend.
+   * If `fallbackToThree` is enabled and mounting fails, switches back to "three".
+   */
+  public async connectRemote(
+    remoteRenderUrl?: string,
+  ): Promise<BevyWasmScene | null> {
+    const wsUrl = remoteRenderUrl ?? this.config.remoteRenderUrl;
+
+    if (this.bevyScene) {
+      this.bevyScene.destroy();
+      this.bevyScene = null;
+    }
+
+    const bevyScene = new BevyWasmScene({
+      elementId: this.elementId,
+      remoteRenderUrl: wsUrl,
+      assetBaseUrl: this.config.assetBaseUrl,
+      envMapUrl: this.config.envMapUrl,
+      wasmPkgUrl: this.config.wasmPkgUrl,
+      quality: this.config.quality,
+      worldName: this.config.worldName,
+      transport: this.transport,
+      wasmModuleLoader: this.config.wasmModuleLoader,
+      fetchFn: this.config.fetchFn,
+      onSelect: this.config.onSelect,
+      onStatusChange: (status: string) => {
+        this.connectionStatus = status;
+        this.bevyStatus$.next(status);
+        this.config.onStatusChange?.(status);
+      },
+      onError: (err: Error) => {
+        this.config.onError?.(err);
+      },
+    });
+
+    this.bevyScene = bevyScene;
+    this.backend = "bevy-wasm";
+
+    try {
+      await bevyScene.mount();
+      return bevyScene;
+    } catch (err) {
+      bevyScene.destroy();
+      this.bevyScene = null;
+
+      if (this.config.fallbackToThree) {
+        console.warn(
+          "Bevy Wasm backend failed to initialize; falling back to Three.js:",
+          err,
+        );
+        this.backend = "three";
+        this.connectionStatus = "disconnected";
+        this.bevyStatus$.next("disconnected");
+        if (this.config.websocketUrl) {
+          this.connect(this.config.websocketUrl, this.config.websocketKey);
+        }
+        return null;
+      }
+
+      throw err;
     }
   }
 
@@ -208,6 +411,11 @@ export class SceneManager {
     }
 
     this.previousRenderTimestampMs = 0;
+
+    if (this.bevyScene) {
+      this.bevyScene.destroy();
+      this.bevyScene = null;
+    }
 
     if (this.scene) {
       this.scene.cleanup();
@@ -229,6 +437,9 @@ export class SceneManager {
    * @returns An Observable of a boolean: Whether the connection status is ready or not.
    */
   public getConnectionStatusAsObservable(): Observable<boolean> {
+    if (this.backend === "bevy-wasm") {
+      return this.bevyStatus$.pipe(map((status) => status === "ready"));
+    }
     return this.transport
       .getConnectionStatus()
       .pipe(map((status) => status === "ready"));
@@ -238,6 +449,17 @@ export class SceneManager {
    * Change the width and height of the visualization upon a resize event.
    */
   public resize(): void {
+    if (this.bevyScene) {
+      const container =
+        this.sceneElement ??
+        (typeof document !== "undefined"
+          ? document.getElementById(this.elementId)
+          : null);
+      if (container) {
+        this.bevyScene.setSize(container.clientWidth, container.clientHeight);
+      }
+      return;
+    }
     if (this.scene) {
       this.scene.setSize(
         this.sceneElement.clientWidth,
@@ -247,12 +469,22 @@ export class SceneManager {
   }
 
   public snapshot(): void {
+    if (this.bevyScene) {
+      this.bevyScene.saveScreenshot(
+        this.bevyScene.getWorldName() || this.transport.getWorld(),
+      );
+      return;
+    }
     if (this.scene) {
       this.scene.saveScreenshot(this.transport.getWorld());
     }
   }
 
   public resetView(): void {
+    if (this.bevyScene) {
+      this.bevyScene.resetView();
+      return;
+    }
     if (this.scene) {
       this.scene.resetView();
     }
@@ -277,12 +509,20 @@ export class SceneManager {
   }
 
   public moveTo(entityName: string): void {
+    if (this.bevyScene) {
+      this.bevyScene.focusEntity(entityName);
+      return;
+    }
     if (this.scene) {
       this.scene.emitter.emit("move_to_entity", entityName);
     }
   }
 
   public select(entityName: string): void {
+    if (this.bevyScene) {
+      this.bevyScene.selectEntityByName(entityName);
+      return;
+    }
     if (this.scene) {
       this.scene.emitter.emit("select_entity", entityName);
     }
@@ -303,6 +543,9 @@ export class SceneManager {
    * @return The list of available models.
    */
   public getModels(): any[] {
+    if (this.bevyScene && this.models.length === 0) {
+      return this.bevyScene.getSceneEntities();
+    }
     return this.models;
   }
 
@@ -310,10 +553,16 @@ export class SceneManager {
    * Disconnect from the Gazebo server
    */
   public disconnect(): void {
+    if (this.bevyScene) {
+      this.bevyScene.destroy();
+      this.bevyScene = null;
+      this.bevyStatus$.next("disconnected");
+    }
+
     // Remove the canvas. Helpful to disconnect and connect several times.
     if (
       this.sceneElement?.childElementCount > 0 &&
-      this.scene.scene.renderer?.domElement
+      this.scene?.scene?.renderer?.domElement
     ) {
       this.sceneElement.removeChild(this.scene.scene.renderer.domElement);
     }
@@ -341,6 +590,12 @@ export class SceneManager {
    * @param key An optional authentication key.
    */
   public connect(url: string, key?: string): void {
+    if (this.backend === "bevy-wasm") {
+      this.bevyMountPromise = this.connectRemote(url)
+        .then(() => undefined)
+        .catch(() => undefined);
+      return;
+    }
     this.transport.connect(url, key);
 
     this.statusSubscription = this.transport
@@ -462,6 +717,10 @@ export class SceneManager {
    * Play the Simulation.
    */
   public play(): void {
+    if (this.bevyScene && !this.transport.getWorld()) {
+      void this.bevyScene.sendWorldControl({ pause: false });
+      return;
+    }
     this.transport.requestService(
       `/world/${this.transport.getWorld()}/control`,
       "ignition.msgs.WorldControl",
@@ -473,6 +732,10 @@ export class SceneManager {
    * Pause the Simulation.
    */
   public pause(): void {
+    if (this.bevyScene && !this.transport.getWorld()) {
+      void this.bevyScene.sendWorldControl({ pause: true });
+      return;
+    }
     this.transport.requestService(
       `/world/${this.transport.getWorld()}/control`,
       "ignition.msgs.WorldControl",

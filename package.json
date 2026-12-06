@@ -13,6 +13,9 @@
     ".": {
       "import": "./dist/gzweb.module.js"
     },
+    "./remote": {
+      "import": "./dist/gzweb-remote.module.js"
+    },
     "./src/*": "./src/*"
   },
   "repository": {
@@ -23,6 +26,7 @@
     "dist/gzweb.js",
     "dist/gzweb.min.js",
     "dist/gzweb.module.js",
+    "dist/gzweb-remote.module.js",
     "package.json",
     "index.js",
     "READEME.md",

@@ -117,6 +117,20 @@ let builds = [
       },
     ],
   },
+
+  // Standalone browser ES module for the Bevy WebGPU Wasm remote backend
+  // (zero external bare-specifier dependencies; directly loadable by demo pages).
+  {
+    input: "tsc-out/src/remote/index.js",
+    plugins: [],
+    output: [
+      {
+        format: "esm",
+        name: "gzwebRemote",
+        file: "dist/gzweb-remote.module.js",
+      },
+    ],
+  },
 ];
 
 export default builds;
