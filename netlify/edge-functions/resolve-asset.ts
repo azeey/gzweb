@@ -1,4 +1,4 @@
-import { ASSET_MAP } from "./asset-map.ts";
+import { ASSET_MAP } from "./lib/asset-map.ts";
 
 /**
  * Netlify Edge Function resolving Gazebo `model://`, `package://`, `file://`,
