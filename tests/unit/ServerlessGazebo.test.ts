@@ -9,6 +9,7 @@ import {
   installGlobalAssetResolver,
   isGuiOverlayEntity,
   loadStaticAssetMap,
+  lookupVirtualAsset,
   MessagePortLike,
   readSabControlHeader,
   readSabRingRecord,
@@ -527,6 +528,69 @@ describe("ServerlessGazebo orchestrator", () => {
 
     // Every world switch must re-emit onStatusChange("ready")
     expect(statusHistory.filter((s) => s === "ready")).toHaveLength(4);
+
+    app.destroy();
+  });
+
+  test("loadCustomWorld restores cached virtualAssets after switching to a preset world and back", async () => {
+    const mockWasm = createMockSabWasm();
+    const { port1, port2 } = createFakeChannel();
+    const fakeWorker: WorkerLike = {
+      onmessage: null,
+      onerror: null,
+      postMessage: jest.fn(),
+      terminate: jest.fn(),
+    };
+    const fetchSpy = jest.fn(async () => ({
+      ok: true,
+      text: async () => `<sdf version="1.9"><world name="shapes"/></sdf>`,
+    }));
+
+    const app = new ServerlessGazebo({
+      elementId: "gz-scene",
+      sabControlBytes: 65536,
+      sabSensorPoolBytes: 65536,
+      wasmModuleLoader: async () => mockWasm,
+      workerFactory: () => fakeWorker,
+      channelFactory: () => ({ port1, port2 }),
+      fetchFn: fetchSpy as any,
+    });
+
+    await app.boot();
+    port2.postMessage({ type: "ready", world: "shapes", topics: [] });
+
+    const glbBytes = new Uint8Array([0x67, 0x6c, 0x54, 0x46]);
+    const virtualPath = "/__gz_virtual/99/Forklift/meshes/forklift.glb";
+    const virtualAssets = new Map([[virtualPath, { bytes: glbBytes, mime: "model/gltf-binary" }]]);
+    const virtualAliasMap = { "model://Forklift/meshes/forklift.glb": virtualPath };
+
+    // 1. Load custom Fuel world with virtual assets
+    await app.loadCustomWorld({
+      worldName: "Forklift_world",
+      sdfXml: `<sdf version="1.9"><world name="Forklift_world"/></sdf>`,
+      virtualAssets,
+      virtualAliasMap,
+    });
+    expect(lookupVirtualAsset(virtualPath)?.bytes).toEqual(glbBytes);
+    expect((globalThis as any).__gzResolveAssetUrl("model://Forklift/meshes/forklift.glb")).toBe(
+      virtualPath,
+    );
+
+    // 2. Switch to preset world ("shapes") -> clears virtual assets
+    await app.loadWorld("shapes");
+    expect(lookupVirtualAsset(virtualPath)).toBeNull();
+
+    // 3. Re-select cached custom world -> virtual assets & aliases are cleanly restored
+    await app.loadCustomWorld({
+      worldName: "Forklift_world",
+      sdfXml: `<sdf version="1.9"><world name="Forklift_world"/></sdf>`,
+      virtualAssets,
+      virtualAliasMap,
+    });
+    expect(lookupVirtualAsset(virtualPath)?.bytes).toEqual(glbBytes);
+    expect((globalThis as any).__gzResolveAssetUrl("model://Forklift/meshes/forklift.glb")).toBe(
+      virtualPath,
+    );
 
     app.destroy();
   });

@@ -2,8 +2,10 @@ import {
   clearVirtualAssets,
   installGlobalAssetResolver,
   loadStaticAssetMap,
+  registerVirtualAssets,
   resolveEnvMapUrl,
   StaticAssetMap,
+  VirtualAssetEntry,
 } from "./AssetResolver";
 import {
   BevyWasmScene,
@@ -203,6 +205,8 @@ export interface CustomWorldSpec {
   iblIntensity?: number | null;
   exposureEv?: number | null;
   virtualFiles?: VirtualFileEntry[];
+  virtualAssets?: ReadonlyMap<string, VirtualAssetEntry>;
+  virtualAliasMap?: Readonly<Record<string, string>>;
   warnings?: string[];
   paused?: boolean;
 }
@@ -801,6 +805,10 @@ export class ServerlessGazebo {
    * without tearing down the active WebGPU/WebGL2 renderer.
    */
   public async loadCustomWorld(spec: CustomWorldSpec): Promise<void> {
+    if (spec.virtualAssets && spec.virtualAssets.size > 0) {
+      clearVirtualAssets();
+      registerVirtualAssets(spec.virtualAssets, spec.virtualAliasMap ?? {});
+    }
     this.isCustomWorldActive = true;
     this.worldName = spec.worldName || "uploaded_world";
     this.scene?.setWorldName(this.worldName);

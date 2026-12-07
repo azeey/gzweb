@@ -472,6 +472,9 @@ let activeFuelUri = "";
 let activeCustomLoadToken = 0;
 let lastUploadResult = null;
 let lastFuelResult = null;
+const MAX_CACHED_CUSTOM_WORLDS = 4;
+// key -> { kind: "fuel" | "uploaded", label: string, fuelUri: string, loaded: LoadedCustomWorld }
+const cachedCustomWorlds = new Map();
 let isSwitchingRenderer = false;
 let cachedEntities = [];
 let cachedSceneTree = [];
@@ -634,9 +637,9 @@ function computeLoadingSnapshot(stats) {
   }
 
   const worldLabel =
-    activeWorldKey === "__fuel__"
+    activeWorldKey.startsWith("__fuel__")
       ? activeCustomLabel || "Fuel World"
-      : activeWorldKey === "__uploaded__"
+      : activeWorldKey.startsWith("__uploaded__")
         ? activeCustomLabel || "Uploaded World"
         : activeWorldKey === "warehouse"
           ? "Warehouse"
@@ -1906,7 +1909,8 @@ const app = new ServerlessGazebo({
 // ---------------------------------------------------------------------------
 
 function upsertCustomWorldOption(value, label) {
-  let opt = el.worldSelect.querySelector(`option[value="${value}"]`);
+  let opt =
+    Array.from(el.worldSelect.options).find((o) => o.value === value) || null;
   if (!opt) {
     opt = document.createElement("option");
     opt.value = value;
@@ -1914,6 +1918,88 @@ function upsertCustomWorldOption(value, label) {
   }
   opt.textContent = label;
   el.worldSelect.value = value;
+}
+
+function registerCachedCustomWorld(optionKey, entry) {
+  if (cachedCustomWorlds.has(optionKey)) {
+    cachedCustomWorlds.delete(optionKey);
+  }
+  cachedCustomWorlds.set(optionKey, entry);
+  while (cachedCustomWorlds.size > MAX_CACHED_CUSTOM_WORLDS) {
+    const oldestKey = cachedCustomWorlds.keys().next().value;
+    if (!oldestKey) break;
+    cachedCustomWorlds.delete(oldestKey);
+    const staleOpt = Array.from(el.worldSelect.options).find(
+      (o) => o.value === oldestKey,
+    );
+    if (staleOpt) staleOpt.remove();
+  }
+}
+
+async function reloadCachedCustomWorld(optionKey) {
+  const entry = cachedCustomWorlds.get(optionKey);
+  if (!entry || !entry.loaded) {
+    logToConsole("warn", "ui", `Cached custom world "${optionKey}" is no longer available.`);
+    return null;
+  }
+  const loadToken = ++activeCustomLoadToken;
+  const { loaded, kind, label, fuelUri } = entry;
+  clearAllErrors();
+  activeFuelUri = kind === "fuel" ? fuelUri : "";
+  activeCustomLabel = label;
+  if (kind === "fuel") {
+    lastFuelResult = loaded;
+  } else {
+    lastUploadResult = loaded;
+  }
+  // Refresh LRU recency in cachedCustomWorlds
+  cachedCustomWorlds.delete(optionKey);
+  cachedCustomWorlds.set(optionKey, entry);
+
+  el.worldSelect.value = optionKey;
+  resetLoadingOverlay(optionKey, "world");
+  resetUiForCustomWorldLoad();
+
+  let succeeded = false;
+  try {
+    await waitForWorkerReady();
+    if (loadToken !== activeCustomLoadToken) {
+      succeeded = true;
+      return loaded;
+    }
+
+    resetSensorPreviewPlaceholders();
+    markWorldLoadDispatched(40);
+
+    await app.loadCustomWorld({
+      worldName: loaded.worldName,
+      sdfXml: loaded.sdfXml,
+      envMapUrl: loaded.envMapUrl,
+      cameraPose: loaded.cameraPose,
+      virtualFiles: loaded.virtualFiles,
+      virtualAssets: loaded.virtualAssets,
+      virtualAliasMap: loaded.virtualAliasMap,
+      warnings: loaded.warnings,
+      paused: cfg.explicitPaused,
+    });
+
+    logToConsole(
+      "info",
+      kind === "fuel" ? "fuel" : "zip",
+      `Reloaded cached ${kind === "fuel" ? "Fuel" : "uploaded"} world "${label}" (${loaded.assetCount} asset(s)).`,
+    );
+    succeeded = true;
+    return loaded;
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    logToConsole("error", kind === "fuel" ? "fuel" : "zip", `Failed to reload "${label}": ${msg}`);
+    showToast(`Failed to reload "${label}": ${msg}`, "error", 9000);
+    throw err;
+  } finally {
+    if (!succeeded) {
+      hideLoadingOverlayNow();
+    }
+  }
 }
 
 function resetUiForCustomWorldLoad() {
@@ -1964,9 +2050,17 @@ async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
       return loaded;
     }
 
+    const optionKey = `__uploaded__:${loaded.worldName}`;
     lastUploadResult = loaded;
     activeCustomLabel = loaded.worldName;
-    upsertCustomWorldOption("__uploaded__", `Uploaded: ${loaded.worldName}`);
+    activeWorldKey = optionKey;
+    registerCachedCustomWorld(optionKey, {
+      kind: "uploaded",
+      label: loaded.worldName,
+      fuelUri: "",
+      loaded,
+    });
+    upsertCustomWorldOption(optionKey, `Uploaded: ${loaded.worldName}`);
     resetUiForCustomWorldLoad();
 
     await waitForWorkerReady();
@@ -1984,6 +2078,8 @@ async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
       envMapUrl: loaded.envMapUrl,
       cameraPose: loaded.cameraPose,
       virtualFiles: loaded.virtualFiles,
+      virtualAssets: loaded.virtualAssets,
+      virtualAliasMap: loaded.virtualAliasMap,
       warnings: loaded.warnings,
       paused: cfg.explicitPaused,
     });
@@ -2072,10 +2168,17 @@ async function handleFuelUriLoad(rawUri) {
       return loaded;
     }
 
+    const optionKey = `__fuel__:${parsed.canonicalUri}`;
     lastFuelResult = loaded;
-    lastUploadResult = loaded;
     activeCustomLabel = parsed.name;
-    upsertCustomWorldOption("__fuel__", `Fuel: ${parsed.name}`);
+    activeWorldKey = optionKey;
+    registerCachedCustomWorld(optionKey, {
+      kind: "fuel",
+      label: parsed.name,
+      fuelUri: parsed.canonicalUri,
+      loaded,
+    });
+    upsertCustomWorldOption(optionKey, `Fuel: ${parsed.name}`);
     resetUiForCustomWorldLoad();
 
     await waitForWorkerReady();
@@ -2093,6 +2196,8 @@ async function handleFuelUriLoad(rawUri) {
       envMapUrl: loaded.envMapUrl,
       cameraPose: loaded.cameraPose,
       virtualFiles: loaded.virtualFiles,
+      virtualAssets: loaded.virtualAssets,
+      virtualAliasMap: loaded.virtualAliasMap,
       warnings: loaded.warnings,
       paused: cfg.explicitPaused,
     });
@@ -2315,7 +2420,7 @@ function buildRendererSwitchUrl(nextRenderer) {
   if (activeTier && activeTier.dataset.tier) {
     nextUrl.searchParams.set("quality", activeTier.dataset.tier);
   }
-  if (activeWorldKey === "__fuel__" && activeFuelUri) {
+  if (activeWorldKey.startsWith("__fuel__") && activeFuelUri) {
     nextUrl.searchParams.set("fuel", activeFuelUri);
     nextUrl.searchParams.delete("world");
     nextUrl.searchParams.delete("env");
@@ -2369,7 +2474,10 @@ if (el.btnFallbackFilament) {
 
 el.worldSelect.addEventListener("change", () => {
   const key = el.worldSelect.value;
-  if (key === "__uploaded__" || key === "__fuel__") return;
+  if (key.startsWith("__uploaded__") || key.startsWith("__fuel__")) {
+    void reloadCachedCustomWorld(key).catch(() => {});
+    return;
+  }
   activeCustomLoadToken++;
   activeFuelUri = "";
   updateWorldUi(key, true);
@@ -2761,6 +2869,7 @@ window.__gzServerlessDemo = {
   openFuelModal: () => setFuelModalOpen(true),
   getLastUploadResult: () => lastUploadResult,
   getLastFuelResult: () => lastFuelResult,
+  getCachedCustomWorlds: () => Array.from(cachedCustomWorlds.keys()),
   isSensorsVisible: () => sensorsVisible,
   isSensorsEnabled: () => app.isSensorsEnabled(),
   setSensorsVisible: (v) => {
@@ -2771,6 +2880,9 @@ window.__gzServerlessDemo = {
   getScene: () => app.getScene(),
   getTransport: () => app.getTransport(),
   loadWorld: (w) => {
+    if (cachedCustomWorlds.has(w)) {
+      return reloadCachedCustomWorld(w);
+    }
     if (w in SERVERLESS_WORLD_PRESETS) {
       activeCustomLoadToken++;
       activeFuelUri = "";

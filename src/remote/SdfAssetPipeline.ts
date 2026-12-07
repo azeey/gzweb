@@ -36,6 +36,8 @@ export interface LoadedCustomWorld {
   envMapUrl: string;
   cameraPose: string | null;
   virtualFiles: VirtualFileEntry[];
+  virtualAssets?: ReadonlyMap<string, VirtualAssetEntry>;
+  virtualAliasMap?: Readonly<Record<string, string>>;
   warnings: string[];
   convertedMeshes: string[];
   assetCount: number;
@@ -1323,6 +1325,8 @@ export async function finalizeSdfWorldAssets(
     envMapUrl: detectedEnvMapUrl,
     cameraPose,
     virtualFiles,
+    virtualAssets: virtualStore,
+    virtualAliasMap: aliasMap,
     warnings,
     convertedMeshes,
     assetCount: virtualStore.size,
