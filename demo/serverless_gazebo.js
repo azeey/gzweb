@@ -12,6 +12,7 @@ import {
   parseFuelUri,
   quatToEulerRpy,
   RENDERER_FEATURE,
+  SensorStreamMux,
   SERVERLESS_WORLD_PRESETS,
   ServerlessGazebo,
   TeleopKeyState,
@@ -408,10 +409,13 @@ const el = {
   statSab: document.getElementById("stat-sab"),
   statRes: document.getElementById("stat-res"),
   rgbCanvas: document.getElementById("sensor-rgb-canvas"),
+  rgbSelect: document.getElementById("sensor-rgb-select"),
   rgbMeta: document.getElementById("rgb-meta"),
   depthCanvas: document.getElementById("sensor-depth-canvas"),
+  depthSelect: document.getElementById("sensor-depth-select"),
   depthMeta: document.getElementById("depth-meta"),
   lidarCanvas: document.getElementById("sensor-lidar-canvas"),
+  lidarSelect: document.getElementById("sensor-lidar-select"),
   lidarMeta: document.getElementById("lidar-meta"),
 };
 
@@ -463,6 +467,8 @@ let sensorsVisible = false;
 const expandedTreeKeys = new Set();
 const initializedExpandWorld = new Set();
 const sensorCounts = { rgb: 0, depth: 0, lidar: 0 };
+const sensorMux = new SensorStreamMux();
+const sensorScopedLabelsByTopic = new Map();
 
 function setTextIfChanged(node, value) {
   if (node && node.textContent !== value) {
@@ -941,10 +947,105 @@ function setSensorsVisible(visible, opts = {}) {
   }
 }
 
+function getSensorSelectEl(kind) {
+  if (kind === "rgb") return el.rgbSelect;
+  if (kind === "depth") return el.depthSelect;
+  return el.lidarSelect;
+}
+
+function syncSensorTopicSelector(kind) {
+  const selectEl = getSensorSelectEl(kind);
+  if (!selectEl) return;
+  const choices = sensorMux.getTopics(kind);
+  const selected = sensorMux.getSelectedTopic(kind);
+
+  if (choices.length <= 1) {
+    selectEl.classList.add("hidden");
+    selectEl.innerHTML = "";
+    return;
+  }
+
+  const digest = choices.map((c) => `${c.topic}=${c.label}`).join("|");
+  if (selectEl.dataset.digest !== digest) {
+    selectEl.dataset.digest = digest;
+    selectEl.innerHTML = "";
+    for (const c of choices) {
+      const opt = document.createElement("option");
+      opt.value = c.topic;
+      opt.textContent = c.label;
+      opt.title = c.topic;
+      selectEl.appendChild(opt);
+    }
+  }
+  if (selected && selectEl.value !== selected) {
+    selectEl.value = selected;
+  }
+  selectEl.classList.remove("hidden");
+}
+
+function syncAllSensorTopicSelectors() {
+  syncSensorTopicSelector("rgb");
+  syncSensorTopicSelector("depth");
+  syncSensorTopicSelector("lidar");
+}
+
+function collectSensorLabelsFromSceneTree(entities) {
+  if (!Array.isArray(entities)) return;
+  for (const ent of entities) {
+    if (!ent || typeof ent !== "object") continue;
+    const topic = typeof ent.topic === "string" ? ent.topic.trim() : "";
+    const scoped =
+      typeof ent.scoped_name === "string" && ent.scoped_name.trim()
+        ? ent.scoped_name.trim()
+        : typeof ent.name === "string" && ent.name.trim()
+          ? ent.name.trim()
+          : "";
+    if (topic && scoped) {
+      sensorScopedLabelsByTopic.set(topic, scoped);
+    }
+  }
+}
+
+function selectSensorTopic(kind, topic) {
+  const res = sensorMux.selectTopic(kind, topic);
+  syncSensorTopicSelector(kind);
+  if (res.cachedFrame && sensorsVisible) {
+    if (kind === "rgb") drawRgbFrame(res.cachedFrame, false, res.frameCount);
+    else if (kind === "depth") drawDepthFrame(res.cachedFrame, false, res.frameCount);
+    else if (kind === "lidar") drawLidarFrame(res.cachedFrame, false, res.frameCount);
+  } else if (!res.cachedFrame) {
+    if (kind === "rgb") setTextIfChanged(el.rgbMeta, "waiting…");
+    else if (kind === "depth") setTextIfChanged(el.depthMeta, "waiting…");
+    else if (kind === "lidar") setTextIfChanged(el.lidarMeta, "waiting…");
+  }
+  return res.selectedTopic;
+}
+
+for (const [kind, selectEl] of [
+  ["rgb", el.rgbSelect],
+  ["depth", el.depthSelect],
+  ["lidar", el.lidarSelect],
+]) {
+  if (!selectEl) continue;
+  selectEl.addEventListener("change", () => {
+    selectSensorTopic(kind, selectEl.value);
+  });
+}
+
 function resetSensorPreviewPlaceholders() {
   sensorCounts.rgb = 0;
   sensorCounts.depth = 0;
   sensorCounts.lidar = 0;
+  sensorMux.reset();
+  sensorScopedLabelsByTopic.clear();
+  for (const kind of ["rgb", "depth", "lidar"]) {
+    const sel = getSensorSelectEl(kind);
+    if (sel) {
+      sel.dataset.digest = "";
+      sel.innerHTML = "";
+      sel.classList.add("hidden");
+    }
+  }
   setTextIfChanged(el.rgbMeta, "waiting…");
   setTextIfChanged(el.depthMeta, "waiting…");
   setTextIfChanged(el.lidarMeta, "waiting…");
@@ -1061,7 +1162,7 @@ function turboColor(t) {
   return [r, g, b];
 }
 
-function drawRgbFrame(frame, countFrame = true) {
+function drawRgbFrame(frame, countFrame = true, displayCount = null) {
   if (countFrame) sensorCounts.rgb++;
   const canvas = el.rgbCanvas;
   const ctx = canvas.getContext("2d");
@@ -1087,10 +1188,11 @@ function drawRgbFrame(frame, countFrame = true) {
     }
   }
   ctx.putImageData(img, 0, 0);
-  setTextIfChanged(el.rgbMeta, `${frame.width}×${frame.height} #${sensorCounts.rgb}`);
+  const shown = displayCount !== null ? displayCount : sensorMux.getFrameCount("rgb") || sensorCounts.rgb;
+  setTextIfChanged(el.rgbMeta, `${frame.width}×${frame.height} #${shown}`);
 }
 
-function drawDepthFrame(frame, countFrame = true) {
+function drawDepthFrame(frame, countFrame = true, displayCount = null) {
   if (countFrame) sensorCounts.depth++;
   const canvas = el.depthCanvas;
   const ctx = canvas.getContext("2d");
@@ -1128,10 +1230,12 @@ function drawDepthFrame(frame, countFrame = true) {
     }
   }
   ctx.putImageData(img, 0, 0);
+  const _unusedDepthCount = displayCount;
+  void _unusedDepthCount;
   setTextIfChanged(el.depthMeta, `${frame.width}×${frame.height} (${valid} px)`);
 }
 
-function drawLidarFrame(frame, countFrame = true) {
+function drawLidarFrame(frame, countFrame = true, displayCount = null) {
   if (countFrame) sensorCounts.lidar++;
   const canvas = el.lidarCanvas;
   const ctx = canvas.getContext("2d");
@@ -1200,20 +1304,27 @@ function drawLidarFrame(frame, countFrame = true) {
   ctx.arc(cx, cy, 3, 0, Math.PI * 2);
   ctx.fill();
 
-  setTextIfChanged(el.lidarMeta, `${frame.hitCount} hits #${sensorCounts.lidar}`);
+  const shown = displayCount !== null ? displayCount : sensorMux.getFrameCount("lidar") || sensorCounts.lidar;
+  setTextIfChanged(el.lidarMeta, `${frame.hitCount} hits #${shown}`);
 }
 
 function repaintLatestSensorFrames() {
   if (!sensorsVisible || typeof app === "undefined" || !app) return;
-  const rgb = app.getLatestRgbFrame();
-  if (rgb) drawRgbFrame(rgb, false);
-  const depth = app.getLatestDepthFrame();
-  if (depth) drawDepthFrame(depth, false);
-  const lidar = app.getLatestLidarFrame();
-  if (lidar) drawLidarFrame(lidar, false);
+  const rgb = sensorMux.getSelectedFrame("rgb") || app.getLatestRgbFrame();
+  if (rgb) drawRgbFrame(rgb, false, sensorMux.getFrameCount("rgb") || sensorCounts.rgb);
+  const depth = sensorMux.getSelectedFrame("depth") || app.getLatestDepthFrame();
+  if (depth) drawDepthFrame(depth, false, sensorMux.getFrameCount("depth") || sensorCounts.depth);
+  const lidar = sensorMux.getSelectedFrame("lidar") || app.getLatestLidarFrame();
+  if (lidar) drawLidarFrame(lidar, false, sensorMux.getFrameCount("lidar") || sensorCounts.lidar);
 }
 
 function handleIncomingSensorFrame(kind, frame) {
+  const topic = frame && frame.topic ? String(frame.topic) : `/${kind}`;
+  const scopedLabel = sensorScopedLabelsByTopic.get(topic);
+  const res = sensorMux.ingestFrame(kind, topic, frame, scopedLabel);
+  if (res.topicListChanged) {
+    syncSensorTopicSelector(kind);
+  }
   if (!worldHasSensors) {
     worldHasSensors = true;
     syncSensorsToggleButton();
@@ -1227,9 +1338,14 @@ function handleIncomingSensorFrame(kind, frame) {
     sensorCounts[kind]++;
     return;
   }
-  if (kind === "rgb") drawRgbFrame(frame, true);
-  else if (kind === "depth") drawDepthFrame(frame, true);
-  else if (kind === "lidar") drawLidarFrame(frame, true);
+  // Only paint frames matching the locked topic for this card so multiple
+  // sensors of the same kind (e.g. front vs back camera) never alternate!
+  if (!res.shouldRender) {
+    return;
+  }
+  if (kind === "rgb") drawRgbFrame(frame, true, res.frameCountForTopic);
+  else if (kind === "depth") drawDepthFrame(frame, true, res.frameCountForTopic);
+  else if (kind === "lidar") drawLidarFrame(frame, true, res.frameCountForTopic);
 }
 
 // ---------------------------------------------------------------------------
@@ -1638,10 +1754,25 @@ const app = new ServerlessGazebo({
     if (hasCmdVel) {
       el.teleopSection.classList.remove("hidden");
     }
+    const enriched = topics.map((t) => ({
+      topic: t.topic,
+      msg_type: t.msg_type,
+      label: sensorScopedLabelsByTopic.get(t.topic) || undefined,
+    }));
+    sensorMux.registerTopics(enriched);
+    syncAllSensorTopicSelectors();
   },
   onPlugins: (plugins) => renderPluginsCard(plugins),
   onSceneTree: (entities) => {
     cachedSceneTree = entities;
+    collectSensorLabelsFromSceneTree(entities);
+    for (const kind of ["rgb", "depth", "lidar"]) {
+      for (const ch of sensorMux.getTopics(kind)) {
+        const lbl = sensorScopedLabelsByTopic.get(ch.topic);
+        if (lbl) sensorMux.registerTopic(kind, ch.topic, lbl);
+      }
+    }
+    syncAllSensorTopicSelectors();
     renderEntityTree(true);
   },
   onWarnings: (warnings) => {
@@ -2541,9 +2672,20 @@ window.__gzServerlessDemo = {
   getLoadingProgress: () => computeLoadingSnapshot(app.getScene()?.getLiveStats() ?? null),
   getSabHeader: () => app.getSabHeader(),
   getSensorCounts: () => ({ ...sensorCounts }),
-  getLatestRgb: () => app.getLatestRgbFrame(),
-  getLatestDepth: () => app.getLatestDepthFrame(),
-  getLatestLidar: () => app.getLatestLidarFrame(),
+  getSelectedSensorTopics: () => ({
+    rgb: sensorMux.getSelectedTopic("rgb"),
+    depth: sensorMux.getSelectedTopic("depth"),
+    lidar: sensorMux.getSelectedTopic("lidar"),
+  }),
+  getSensorTopics: () => ({
+    rgb: sensorMux.getTopics("rgb"),
+    depth: sensorMux.getTopics("depth"),
+    lidar: sensorMux.getTopics("lidar"),
+  }),
+  selectSensorTopic,
+  getLatestRgb: () => sensorMux.getSelectedFrame("rgb") ?? app.getLatestRgbFrame(),
+  getLatestDepth: () => sensorMux.getSelectedFrame("depth") ?? app.getLatestDepthFrame(),
+  getLatestLidar: () => sensorMux.getSelectedFrame("lidar") ?? app.getLatestLidarFrame(),
   sendCmdVel: (lin, ang) => publishTeleop(lin, ang),
   getHeldTeleopKeys: () => teleopKeys.getHeldKeys(),
   sendDriveGoal: (x, y, z = 0, yaw) => app.sendDriveGoal(x, y, z, yaw),

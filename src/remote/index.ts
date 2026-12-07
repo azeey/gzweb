@@ -54,6 +54,16 @@ export {
   SceneTreeNode,
 } from "./SceneTree";
 export {
+  classifySensorTopic,
+  formatSensorTopicLabel,
+  IngestSensorResult,
+  pickBestDefaultSensorTopic,
+  scoreDefaultSensorTopic,
+  SensorStreamKind,
+  SensorStreamMux,
+  SensorTopicChoice,
+} from "./SensorStreamMux";
+export {
   computeTeleopTwist,
   normalizeTeleopKey,
   TeleopDirections,

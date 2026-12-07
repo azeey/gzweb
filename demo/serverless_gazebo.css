@@ -1317,16 +1317,48 @@ body.hud-collapsed .toast-container {
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+  width: 210px;
 }
 
 .sensor-card-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 5px;
   font-size: 11px;
   font-weight: 600;
   color: var(--text);
+  min-width: 0;
+}
+
+.sensor-card-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.sensor-topic-select {
+  max-width: 102px;
+  min-width: 0;
+  padding: 1px 4px;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(15, 23, 42, 0.9);
+  color: #e2e8f0;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  outline: none;
+  cursor: pointer;
+  flex-shrink: 1;
+}
+
+.sensor-topic-select:focus {
+  border-color: var(--gz-orange);
+}
+
+.sensor-topic-select.hidden {
+  display: none !important;
 }
 
 .sensor-meta {
@@ -1334,6 +1366,8 @@ body.hud-collapsed .toast-container {
   color: var(--text-muted);
   font-weight: 400;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .sensor-card canvas {
@@ -1373,6 +1407,9 @@ body.hud-collapsed .toast-container {
     padding: 4px 7px;
     font-size: 11px;
     gap: 4px;
+  }
+  .sensor-card {
+    width: 176px;
   }
   .sensor-card canvas {
     width: 176px;

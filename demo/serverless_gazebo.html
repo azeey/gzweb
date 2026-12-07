@@ -612,7 +612,13 @@
       <section id="sensor-dock" class="sensor-dock glass hidden" aria-label="Sensors">
         <div class="sensor-card">
           <div class="sensor-card-header">
-            <span>RGB Camera</span>
+            <span class="sensor-card-title">RGB Camera</span>
+            <select
+              id="sensor-rgb-select"
+              class="sensor-topic-select hidden"
+              aria-label="Select RGB camera topic"
+              title="Select RGB camera stream"
+            ></select>
             <span class="mono sensor-meta" id="rgb-meta">waiting…</span>
           </div>
           <canvas id="sensor-rgb-canvas" width="240" height="160"></canvas>
@@ -620,7 +626,13 @@
 
         <div class="sensor-card">
           <div class="sensor-card-header">
-            <span>Depth Camera</span>
+            <span class="sensor-card-title">Depth Camera</span>
+            <select
+              id="sensor-depth-select"
+              class="sensor-topic-select hidden"
+              aria-label="Select Depth camera topic"
+              title="Select Depth camera stream"
+            ></select>
             <span class="mono sensor-meta" id="depth-meta">waiting…</span>
           </div>
           <canvas id="sensor-depth-canvas" width="240" height="160"></canvas>
@@ -628,7 +640,13 @@
 
         <div class="sensor-card">
           <div class="sensor-card-header">
-            <span id="lidar-title">WebGPU BVH 3D Lidar (BEV)</span>
+            <span id="lidar-title" class="sensor-card-title">WebGPU BVH 3D Lidar (BEV)</span>
+            <select
+              id="sensor-lidar-select"
+              class="sensor-topic-select hidden"
+              aria-label="Select Lidar topic"
+              title="Select Lidar stream"
+            ></select>
             <span class="mono sensor-meta" id="lidar-meta">waiting…</span>
           </div>
           <canvas id="sensor-lidar-canvas" width="240" height="160"></canvas>
