@@ -9,8 +9,7 @@
 .gazebo-brand-btn {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 4px 9px 4px 6px;
+  padding: 4px 8px;
   border-radius: 8px;
   border: 1px solid rgba(245, 129, 19, 0.28);
   background: rgba(245, 129, 19, 0.08);
@@ -26,16 +25,32 @@
   border-color: rgba(245, 129, 19, 0.55);
 }
 
-.gazebo-logo-svg {
+.gazebo-horz-logo {
   display: block;
+  height: 24px;
+  width: auto;
   flex-shrink: 0;
 }
 
-.gazebo-wordmark {
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: 0.25px;
-  color: #f8fafc;
+.about-vert-logo {
+  display: block;
+  height: 68px;
+  width: auto;
+  flex-shrink: 0;
+}
+
+.loading-gz-mark {
+  display: block;
+  height: 20px;
+  width: auto;
+  flex-shrink: 0;
+}
+
+.watermark-gz-mark {
+  display: block;
+  height: 17px;
+  width: auto;
+  flex-shrink: 0;
 }
 
 /* Spacious, Non-Shifting Top Bar */

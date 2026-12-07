@@ -615,6 +615,14 @@ function main() {
     path.join(outDir, "demo"),
     (name) => /\.(html|css|js|svg|png)$/i.test(name),
   );
+  const demoAssetsSrc = path.join(GZWEB_ROOT, "demo/assets");
+  if (fs.existsSync(demoAssetsSrc)) {
+    copyMatchingFiles(
+      demoAssetsSrc,
+      path.join(outDir, "demo/assets"),
+      (name) => /\.(svg|png|ico|webp)$/i.test(name),
+    );
+  }
   copyFileEnsured(
     remoteBundleSrc,
     path.join(outDir, "dist/gzweb-remote.module.js"),

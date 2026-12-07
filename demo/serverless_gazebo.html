@@ -4,6 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Gazebo Serverless (MuJoCo + Bevy WebGPU / Filament WebGL2 Wasm)</title>
+    <link rel="icon" type="image/svg+xml" href="./assets/gazebo_mark.svg" />
     <link rel="stylesheet" href="./bevy_remote.css" />
     <link rel="stylesheet" href="./serverless_gazebo.css" />
   </head>
@@ -30,6 +31,7 @@
       <div id="loading-overlay" class="loading-overlay" role="status" aria-live="polite">
         <div class="loading-card glass">
           <div class="loading-header">
+            <img class="loading-gz-mark" src="./assets/gazebo_mark.svg" alt="" width="18" height="21" />
             <span class="mini-spinner"></span>
             <span id="loading-stage" class="loading-stage">Booting Gazebo Serverless…</span>
             <span id="loading-pct" class="loading-pct mono">0%</span>
@@ -68,12 +70,13 @@
         <div class="about-card glass">
           <div class="about-header">
             <div class="about-brand-row">
-              <svg class="gazebo-logo-svg" viewBox="0 0 36 36" width="28" height="28" aria-hidden="true">
-                <polygon points="18,2 32,10 18,18 4,10" fill="#F58113" />
-                <polygon points="4,10 18,18 18,34 4,26" fill="#D96B08" />
-                <polygon points="32,10 18,18 18,34 32,26" fill="#2A7DE1" />
-                <polyline points="27,16 20,20 20,28 28,23.5 28,19.5 24,21.8" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
+              <img
+                class="about-vert-logo"
+                src="./assets/gazebo_vert_neg.svg"
+                alt="Gazebo"
+                width="54"
+                height="77"
+              />
               <div>
                 <h2 id="about-title">About Gazebo Remote Wasm</h2>
                 <div class="about-subtitle">100% Serverless In-Browser Robotics Simulation</div>
@@ -119,13 +122,13 @@
             type="button"
             title="About Gazebo Remote Wasm"
           >
-            <svg class="gazebo-logo-svg" viewBox="0 0 36 36" width="22" height="22" aria-hidden="true">
-              <polygon points="18,2 32,10 18,18 4,10" fill="#F58113" />
-              <polygon points="4,10 18,18 18,34 4,26" fill="#D96B08" />
-              <polygon points="32,10 18,18 18,34 32,26" fill="#2A7DE1" />
-              <polyline points="27,16 20,20 20,28 28,23.5 28,19.5 24,21.8" fill="none" stroke="#FFFFFF" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span class="gazebo-wordmark">Gazebo</span>
+            <img
+              class="gazebo-horz-logo"
+              src="./assets/gazebo_horz_neg.svg"
+              alt="Gazebo"
+              width="98"
+              height="24"
+            />
           </button>
 
           <div
@@ -529,11 +532,7 @@
 
       <!-- Subtle Translucent Bottom-Right Gazebo Watermark Badge -->
       <div id="gz-watermark" class="gz-watermark" aria-hidden="true">
-        <svg viewBox="0 0 36 36" width="16" height="16">
-          <polygon points="18,2 32,10 18,18 4,10" fill="#F58113" />
-          <polygon points="4,10 18,18 18,34 4,26" fill="#D96B08" />
-          <polygon points="32,10 18,18 18,34 32,26" fill="#2A7DE1" />
-        </svg>
+        <img class="watermark-gz-mark" src="./assets/gazebo_mark.svg" alt="" width="16" height="19" />
         <span id="watermark-text">Gazebo · Serverless Wasm</span>
       </div>
     </div>
