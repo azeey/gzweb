@@ -460,6 +460,77 @@ describe("ServerlessGazebo orchestrator", () => {
     expect(app.getScene()).toBeNull();
   });
 
+  test("loadWorld and loadCustomWorld transition ready -> running -> ready and increment getWorldReadySeq", async () => {
+    const mockWasm = createMockSabWasm();
+    const { port1, port2 } = createFakeChannel();
+    const fakeWorker: WorkerLike = {
+      onmessage: null,
+      onerror: null,
+      postMessage: jest.fn(),
+      terminate: jest.fn(),
+    };
+    const fetchSpy = jest.fn(async () => ({
+      ok: true,
+      text: async () => `<sdf version="1.9"><world name="shapes"/></sdf>`,
+    }));
+    const statusHistory: string[] = [];
+
+    const app = new ServerlessGazebo({
+      elementId: "gz-scene",
+      sabControlBytes: 65536,
+      sabSensorPoolBytes: 65536,
+      wasmModuleLoader: async () => mockWasm,
+      workerFactory: () => fakeWorker,
+      channelFactory: () => ({ port1, port2 }),
+      fetchFn: fetchSpy as any,
+      onStatusChange: (s) => statusHistory.push(s),
+    });
+
+    await app.boot();
+    expect(app.getWorldReadySeq()).toBe(0);
+
+    // 1. Initial boot world ready
+    port2.postMessage({ type: "ready", world: "shapes", topics: [] });
+    expect(app.getStatus()).toBe("ready");
+    expect(app.getWorldReadySeq()).toBe(1);
+
+    // 2. Switch to custom Fuel world #1 (Tugbot) -> must drop to "running" until worker ready arrives
+    await app.loadCustomWorld({
+      worldName: "world_demo",
+      sdfXml: `<sdf version="1.9"><world name="world_demo"/></sdf>`,
+    });
+    expect(app.getStatus()).toBe("running");
+    expect(app.getWorldReadySeq()).toBe(1);
+
+    port2.postMessage({ type: "ready", world: "world_demo", topics: [] });
+    expect(app.getStatus()).toBe("ready");
+    expect(app.getWorldReadySeq()).toBe(2);
+
+    // 3. Switch to custom Fuel world #2 (Forklift) -> ready -> running -> ready again
+    await app.loadCustomWorld({
+      worldName: "Forklift_world",
+      sdfXml: `<sdf version="1.9"><world name="Forklift_world"/></sdf>`,
+    });
+    expect(app.getStatus()).toBe("running");
+    expect(app.getWorldReadySeq()).toBe(2);
+
+    port2.postMessage({ type: "ready", world: "Forklift_world", topics: [] });
+    expect(app.getStatus()).toBe("ready");
+    expect(app.getWorldReadySeq()).toBe(3);
+
+    // 4. Switch to preset world -> ready -> running -> ready
+    await app.loadWorld("shapes");
+    expect(app.getStatus()).toBe("running");
+    port2.postMessage({ type: "ready", world: "shapes", topics: [] });
+    expect(app.getStatus()).toBe("ready");
+    expect(app.getWorldReadySeq()).toBe(4);
+
+    // Every world switch must re-emit onStatusChange("ready")
+    expect(statusHistory.filter((s) => s === "ready")).toHaveLength(4);
+
+    app.destroy();
+  });
+
   test("BevyWasmScene errors clearly if start_bevy_v2_sab is missing in SAB mode", async () => {
     const wasmWithoutSab = createMockSabWasm();
     delete wasmWithoutSab.start_bevy_v2_sab;

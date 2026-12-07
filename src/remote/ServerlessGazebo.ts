@@ -344,6 +344,7 @@ export class ServerlessGazebo {
 
   private worldName: string;
   private status: string = "disconnected";
+  private worldReadySeq: number = 0;
   private booted: boolean = false;
   private destroyed: boolean = false;
   private sensorsEnabled: boolean = true;
@@ -395,6 +396,15 @@ export class ServerlessGazebo {
 
   public getStatus(): string {
     return this.status;
+  }
+
+  /**
+   * Monotonically increments every time the MuJoCo Wasm Worker finishes
+   * loading a world and emits a `ready` message. Allows UI loading overlays
+   * to distinguish the new world's `ready` signal from a previous world.
+   */
+  public getWorldReadySeq(): number {
+    return this.worldReadySeq;
   }
 
   public isBooted(): boolean {
@@ -608,6 +618,7 @@ export class ServerlessGazebo {
       });
 
       this.portTransport.onReady(() => {
+        this.worldReadySeq += 1;
         const w = this.portTransport.getWorld();
         if (w) {
           this.worldName = w;
@@ -760,6 +771,9 @@ export class ServerlessGazebo {
     this.subscribeDefaultWorldTopics(spec.worldName);
 
     const sdfXml = await this.fetchSdfXml(spec.sdfUrl);
+    if (this.booted) {
+      this.setStatus("running");
+    }
     this.portTransport.postRaw({
       type: "load_world",
       worldName: spec.worldName,
@@ -815,6 +829,9 @@ export class ServerlessGazebo {
         }))
       : undefined;
 
+    if (this.booted) {
+      this.setStatus("running");
+    }
     this.portTransport.postRaw({
       type: "load_world",
       worldName: this.worldName,

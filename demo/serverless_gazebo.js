@@ -45,6 +45,15 @@ function logToConsole(level, source, message) {
   consoleStore.add(level, source, message);
 }
 
+let onUncaughtRendererCrash = null;
+
+function isRendererCrashError(msg, filename = "") {
+  const combined = `${msg || ""} ${filename || ""}`;
+  return /Aborted\(|gz_filament_renderer|gz_bevy_renderer|RuntimeError:\s*(?:unreachable|memory access out of bounds|Aborted)/i.test(
+    combined,
+  );
+}
+
 (function installConsoleCapture() {
   if (typeof window === "undefined" || window.__gzConsoleCaptureInstalled) return;
   window.__gzConsoleCaptureInstalled = true;
@@ -76,13 +85,20 @@ function logToConsole(level, source, message) {
 
   window.addEventListener("error", (ev) => {
     const msg = ev?.message || String(ev?.error || "Uncaught window error");
+    const filename = ev?.filename || "";
     consoleStore.add("error", inferLogSource(msg), msg);
+    if (isRendererCrashError(msg, filename) && typeof onUncaughtRendererCrash === "function") {
+      onUncaughtRendererCrash(msg);
+    }
   });
   window.addEventListener("unhandledrejection", (ev) => {
     const reason = ev?.reason;
     const msg =
       reason instanceof Error ? reason.message : String(reason || "Unhandled promise rejection");
     consoleStore.add("error", inferLogSource(msg), msg);
+    if (isRendererCrashError(msg) && typeof onUncaughtRendererCrash === "function") {
+      onUncaughtRendererCrash(msg);
+    }
   });
 })();
 
@@ -106,6 +122,9 @@ const progressState = {
   nextReqId: 1,
   lastObservedMeshes: 0,
   lastMeshChangeMs: Date.now(),
+  baselineReadySeq: 0,
+  baselineDeltasReceived: 0,
+  worldSwitchDispatched: true,
   fadeTimer: null,
 };
 
@@ -450,6 +469,7 @@ if (el.watermarkText) {
 let activeWorldKey = cfg.presetKey;
 let activeCustomLabel = "";
 let activeFuelUri = "";
+let activeCustomLoadToken = 0;
 let lastUploadResult = null;
 let lastFuelResult = null;
 let isSwitchingRenderer = false;
@@ -551,6 +571,8 @@ function resetLoadingOverlay(worldKey, phase = "world") {
     clearTimeout(progressState.fadeTimer);
     progressState.fadeTimer = null;
   }
+  const curStats =
+    typeof app !== "undefined" && app ? app.getScene()?.getLiveStats() ?? null : null;
   progressState.phase = phase;
   progressState.worldKey = worldKey;
   progressState.customStage = "";
@@ -560,6 +582,12 @@ function resetLoadingOverlay(worldKey, phase = "world") {
   progressState.maxPct = 5;
   progressState.lastObservedMeshes = 0;
   progressState.lastMeshChangeMs = Date.now();
+  progressState.baselineReadySeq =
+    typeof app !== "undefined" && app ? app.getWorldReadySeq() : 0;
+  progressState.baselineDeltasReceived = curStats
+    ? Number(curStats.deltasReceived || 0)
+    : 0;
+  progressState.worldSwitchDispatched = phase === "boot";
   if (phase === "world" || phase === "upload") {
     progressState.items.clear();
     progressState.activeCount = 0;
@@ -568,6 +596,27 @@ function resetLoadingOverlay(worldKey, phase = "world") {
     el.loadingOverlay.classList.remove("hidden", "fade-out");
   }
   renderLoadingOverlay();
+}
+
+function markWorldLoadDispatched(minPct = 78) {
+  const curStats =
+    typeof app !== "undefined" && app ? app.getScene()?.getLiveStats() ?? null : null;
+  progressState.phase = "world";
+  progressState.customStage = "";
+  progressState.customDetail = "";
+  progressState.startedAt = Date.now();
+  progressState.lastObservedMeshes = 0;
+  progressState.lastMeshChangeMs = Date.now();
+  progressState.baselineReadySeq =
+    typeof app !== "undefined" && app ? app.getWorldReadySeq() : 0;
+  progressState.baselineDeltasReceived = curStats
+    ? Number(curStats.deltasReceived || 0)
+    : 0;
+  progressState.worldSwitchDispatched = true;
+  if (minPct > 0) {
+    progressState.maxPct = Math.max(progressState.maxPct, minPct);
+  }
+  renderLoadingOverlay(curStats);
 }
 
 function computeLoadingSnapshot(stats) {
@@ -714,9 +763,12 @@ function checkLoadingCompletion(stats) {
   if (!progressState.visible || progressState.phase === "upload") return;
   renderLoadingOverlay(stats);
 
+  if (!progressState.worldSwitchDispatched) return;
+
   const now = Date.now();
   const meshes = stats ? stats.meshCount || 0 : 0;
   const visuals = stats ? stats.visualCount || 0 : 0;
+  const deltasReceived = stats ? Number(stats.deltasReceived || 0) : 0;
   if (meshes !== progressState.lastObservedMeshes) {
     progressState.lastObservedMeshes = meshes;
     progressState.lastMeshChangeMs = now;
@@ -725,6 +777,8 @@ function checkLoadingCompletion(stats) {
   const elapsedMs = now - progressState.startedAt;
   const stableMs = now - progressState.lastMeshChangeMs;
   const isReady = app.getStatus() === "ready";
+  const hasNewWorldReady = app.getWorldReadySeq() > progressState.baselineReadySeq;
+  const hasNewRendererDelta = deltasReceived > progressState.baselineDeltasReceived;
   const isWarehouse = activeWorldKey === "warehouse";
   const isHelmet = activeWorldKey === "damaged_helmet";
   const minMeshes = isWarehouse ? 20 : 1;
@@ -736,6 +790,8 @@ function checkLoadingCompletion(stats) {
 
   if (
     isReady &&
+    hasNewWorldReady &&
+    hasNewRendererDelta &&
     progressState.activeCount === 0 &&
     pendingAssets === 0 &&
     elapsedMs >= minElapsedMs &&
@@ -744,7 +800,15 @@ function checkLoadingCompletion(stats) {
   ) {
     dismissLoadingOverlay(stats);
   } else if (elapsedMs >= 20000) {
-    dismissLoadingOverlay(stats);
+    if (!hasNewWorldReady || !hasNewRendererDelta) {
+      hideLoadingOverlayNow();
+      const label = activeCustomLabel || activeWorldKey || "world";
+      const msg = `Timed out waiting for ${isFilament ? "Filament WebGL2" : "Bevy WebGPU"} to render "${label}".`;
+      logToConsole("error", "render", msg);
+      showToast(msg, "error", 9500);
+    } else {
+      dismissLoadingOverlay(stats);
+    }
   }
 }
 
@@ -790,6 +854,17 @@ function clearAllErrors() {
     setConnPill("connected", app.getStatus() === "ready" ? "LIVE" : "SAB");
   }
 }
+
+onUncaughtRendererCrash = (msg) => {
+  hideLoadingOverlayNow();
+  setConnPill("error", "ERR");
+  const engineLabel = isFilament ? "Filament WebGL2" : "Bevy WebGPU";
+  showToast(
+    `${engineLabel} renderer error: ${msg}. Open Console or switch renderer.`,
+    "error",
+    12000,
+  );
+};
 
 if (el.btnDismissStatus) {
   el.btnDismissStatus.addEventListener("click", () => hideOverlay());
@@ -1038,6 +1113,13 @@ function resetSensorPreviewPlaceholders() {
   sensorCounts.lidar = 0;
   sensorMux.reset();
   sensorScopedLabelsByTopic.clear();
+  for (const canvas of [el.rgbCanvas, el.depthCanvas, el.lidarCanvas]) {
+    if (!canvas) continue;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+  }
   for (const kind of ["rgb", "depth", "lidar"]) {
     const sel = getSensorSelectEl(kind);
     if (sel) {
@@ -1319,6 +1401,17 @@ function repaintLatestSensorFrames() {
 }
 
 function handleIncomingSensorFrame(kind, frame) {
+  // Drop stale sensor frames from the previous world while a world switch is in flight.
+  if (
+    typeof app !== "undefined" &&
+    app &&
+    (app.getStatus() !== "ready" ||
+      (progressState.visible &&
+        progressState.worldSwitchDispatched &&
+        app.getWorldReadySeq() <= progressState.baselineReadySeq))
+  ) {
+    return;
+  }
   const topic = frame && frame.topic ? String(frame.topic) : `/${kind}`;
   const scopedLabel = sensorScopedLabelsByTopic.get(topic);
   const res = sensorMux.ingestFrame(kind, topic, frame, scopedLabel);
@@ -1761,6 +1854,14 @@ const app = new ServerlessGazebo({
     }));
     sensorMux.registerTopics(enriched);
     syncAllSensorTopicSelectors();
+    const hasRegisteredSensors =
+      sensorMux.getTopics("rgb").length > 0 ||
+      sensorMux.getTopics("depth").length > 0 ||
+      sensorMux.getTopics("lidar").length > 0;
+    if (!hasRegisteredSensors) {
+      worldHasSensors = false;
+      setSensorsVisible(false, { syncWorker: false });
+    }
   },
   onPlugins: (plugins) => renderPluginsCard(plugins),
   onSceneTree: (entities) => {
@@ -1835,6 +1936,7 @@ function resetUiForCustomWorldLoad() {
 }
 
 async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
+  const loadToken = ++activeCustomLoadToken;
   clearAllErrors();
   activeFuelUri = "";
   activeCustomLabel = fileName.replace(/\.zip$/i, "");
@@ -1850,22 +1952,31 @@ async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
       fileName,
       converterModuleUrl: "/dist/gzweb-mesh-converter.module.js",
       onProgress: (stage, detail) => {
+        if (loadToken !== activeCustomLoadToken) return;
         progressState.customStage = stage;
         progressState.customDetail = detail || "";
         progressState.maxPct = Math.min(72, progressState.maxPct + 8);
         renderLoadingOverlay();
       },
     });
+    if (loadToken !== activeCustomLoadToken) {
+      succeeded = true;
+      return loaded;
+    }
 
     lastUploadResult = loaded;
     activeCustomLabel = loaded.worldName;
     upsertCustomWorldOption("__uploaded__", `Uploaded: ${loaded.worldName}`);
     resetUiForCustomWorldLoad();
 
-    progressState.phase = "world";
-    progressState.customStage = "";
-    progressState.maxPct = Math.max(progressState.maxPct, 75);
-    renderLoadingOverlay();
+    await waitForWorkerReady();
+    if (loadToken !== activeCustomLoadToken) {
+      succeeded = true;
+      return loaded;
+    }
+
+    resetSensorPreviewPlaceholders();
+    markWorldLoadDispatched(75);
 
     await app.loadCustomWorld({
       worldName: loaded.worldName,
@@ -1922,6 +2033,7 @@ function waitForWorkerReady(timeoutMs = 10000) {
 }
 
 async function handleFuelUriLoad(rawUri) {
+  const loadToken = ++activeCustomLoadToken;
   clearAllErrors();
   const trimmed = String(rawUri || "").trim();
   const parsed = parseFuelUri(trimmed);
@@ -1948,12 +2060,17 @@ async function handleFuelUriLoad(rawUri) {
     const loaded = await loadFuelWorld(trimmed, {
       converterModuleUrl: "/dist/gzweb-mesh-converter.module.js",
       onProgress: (stage, detail) => {
+        if (loadToken !== activeCustomLoadToken) return;
         progressState.customStage = stage;
         progressState.customDetail = detail || "";
         progressState.maxPct = Math.min(76, progressState.maxPct + 5);
         renderLoadingOverlay();
       },
     });
+    if (loadToken !== activeCustomLoadToken) {
+      succeeded = true;
+      return loaded;
+    }
 
     lastFuelResult = loaded;
     lastUploadResult = loaded;
@@ -1961,12 +2078,14 @@ async function handleFuelUriLoad(rawUri) {
     upsertCustomWorldOption("__fuel__", `Fuel: ${parsed.name}`);
     resetUiForCustomWorldLoad();
 
-    progressState.phase = "world";
-    progressState.customStage = "";
-    progressState.maxPct = Math.max(progressState.maxPct, 78);
-    renderLoadingOverlay();
-
     await waitForWorkerReady();
+    if (loadToken !== activeCustomLoadToken) {
+      succeeded = true;
+      return loaded;
+    }
+
+    resetSensorPreviewPlaceholders();
+    markWorldLoadDispatched(78);
 
     await app.loadCustomWorld({
       worldName: loaded.worldName,
@@ -2251,6 +2370,7 @@ if (el.btnFallbackFilament) {
 el.worldSelect.addEventListener("change", () => {
   const key = el.worldSelect.value;
   if (key === "__uploaded__" || key === "__fuel__") return;
+  activeCustomLoadToken++;
   activeFuelUri = "";
   updateWorldUi(key, true);
   resetLoadingOverlay(key, "world");
@@ -2262,6 +2382,7 @@ el.worldSelect.addEventListener("change", () => {
   cachedEntities = [];
   lastTreeDigest = "";
   renderEntityTree(true);
+  markWorldLoadDispatched(10);
   void app.loadWorld(key);
 });
 
@@ -2651,6 +2772,7 @@ window.__gzServerlessDemo = {
   getTransport: () => app.getTransport(),
   loadWorld: (w) => {
     if (w in SERVERLESS_WORLD_PRESETS) {
+      activeCustomLoadToken++;
       activeFuelUri = "";
       el.worldSelect.value = w;
       updateWorldUi(w, true);
@@ -2659,6 +2781,7 @@ window.__gzServerlessDemo = {
       cachedEntities = [];
       lastTreeDigest = "";
       renderEntityTree(true);
+      markWorldLoadDispatched(10);
     }
     return app.loadWorld(w);
   },
