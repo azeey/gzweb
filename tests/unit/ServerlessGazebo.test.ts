@@ -764,6 +764,32 @@ describe("ServerlessGazebo orchestrator", () => {
     expect(app.getSceneTreeEntities()).toHaveLength(4);
     expect(receivedTrees).toHaveLength(1);
 
+    // setSensorsEnabled sends { type: "set_sensors_enabled", enabled } over MessagePort
+    const workerMsgs: any[] = [];
+    port2.onmessage = (ev: any) => workerMsgs.push(ev.data);
+    expect(app.isSensorsEnabled()).toBe(true);
+    app.setSensorsEnabled(false);
+    expect(app.isSensorsEnabled()).toBe(false);
+    app.setSensorsEnabled(true);
+    expect(app.isSensorsEnabled()).toBe(true);
+    expect(workerMsgs).toEqual([
+      { type: "set_sensors_enabled", enabled: false },
+      { type: "set_sensors_enabled", enabled: true },
+    ]);
+
+    // loadCustomWorld with cameraPose: null resets to clean 3/4 overview pose (never leaks prior close-up pose)
+    (mockWasm.set_camera_pose as jest.Mock).mockClear();
+    await app.loadCustomWorld({
+      worldName: "test_shapes",
+      sdfXml: "<sdf><world name='test_shapes'/></sdf>",
+      cameraPose: null,
+    });
+    expect(mockWasm.set_camera_pose).toHaveBeenCalledTimes(1);
+    const [cx, cy, cz] = (mockWasm.set_camera_pose as jest.Mock).mock.calls[0];
+    expect(cx).toBeCloseTo(5.0, 2);
+    expect(cy).toBeCloseTo(-5.0, 2);
+    expect(cz).toBeCloseTo(3.2, 2);
+
     app.terminateWorkerFast();
     expect(fakeWorker.terminate).toHaveBeenCalledTimes(1);
     app.destroy();

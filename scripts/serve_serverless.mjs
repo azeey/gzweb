@@ -17,7 +17,215 @@ import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
+
+const FUEL_UPSTREAM_ORIGIN = "https://fuel.gazebosim.org";
+const FUEL_MAX_REDIRECTS = 2;
+
+function hasUnsafeFuelPathChars(raw) {
+  if (!raw || raw.includes("\0") || raw.includes("\\")) {
+    return true;
+  }
+  if (/(^|\/)(?:\.\.|%2e%2e)(\/|$)/i.test(raw)) {
+    return true;
+  }
+  try {
+    const decoded = decodeURIComponent(raw);
+    if (decoded.includes("\0") || decoded.includes("\\")) {
+      return true;
+    }
+    if (/(^|\/)\.\.(\/|$)/.test(decoded)) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function resolveFuelProxyUpstream(reqPathname) {
+  const prefix = "/api/fuel/";
+  if (!reqPathname.startsWith(prefix)) {
+    return { ok: false, status: 403, message: "Forbidden: invalid Fuel proxy path." };
+  }
+  const rawSubpath = reqPathname.slice(prefix.length);
+  if (!rawSubpath || rawSubpath.startsWith("/") || hasUnsafeFuelPathChars(rawSubpath)) {
+    return { ok: false, status: 403, message: "Forbidden: unsafe or empty Fuel path." };
+  }
+
+  let apiPath = null;
+  if (rawSubpath.startsWith("1.0/")) {
+    apiPath = `/${rawSubpath}`;
+  } else {
+    const hostMatch = rawSubpath.match(
+      /^(?:https?:\/\/)?(fuel\.gazebosim\.org|fuel\.ignitionrobotics\.org)\/(1\.0\/.+)$/i,
+    );
+    if (hostMatch && hostMatch[2]) {
+      apiPath = `/${hostMatch[2]}`;
+    }
+  }
+
+  if (!apiPath) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Forbidden: only https://fuel.gazebosim.org/1.0/ resources are permitted.",
+    };
+  }
+  if (apiPath.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(apiPath.slice(1))) {
+    return { ok: false, status: 403, message: "Forbidden: disallowed scheme in Fuel path." };
+  }
+
+  let upstream;
+  try {
+    upstream = new URL(apiPath, FUEL_UPSTREAM_ORIGIN);
+  } catch {
+    return { ok: false, status: 403, message: "Forbidden: malformed Fuel URL." };
+  }
+
+  if (
+    upstream.origin !== FUEL_UPSTREAM_ORIGIN ||
+    !upstream.pathname.startsWith("/1.0/") ||
+    hasUnsafeFuelPathChars(upstream.pathname)
+  ) {
+    return { ok: false, status: 403, message: "Forbidden: upstream host or path outside allowlist." };
+  }
+
+  const segments = upstream.pathname.split("/").filter((s) => s.length > 0);
+  if (
+    segments.length < 4 ||
+    segments[0] !== "1.0" ||
+    (segments[2] !== "models" && segments[2] !== "worlds")
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Forbidden: Fuel path must target /1.0/<owner>/<models|worlds>/<name>.",
+    };
+  }
+
+  return { ok: true, upstreamUrl: upstream.toString() };
+}
+
+async function handleFuelProxyRequest(req, res, rawUrl, pathname) {
+  if (req.method !== "GET") {
+    res.writeHead(405, {
+      Allow: "GET, OPTIONS",
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end("Method Not Allowed");
+    return;
+  }
+
+  const rawPath = rawUrl.split("?")[0].split("#")[0];
+  if (hasUnsafeFuelPathChars(rawPath)) {
+    res.writeHead(403, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end("Forbidden: path traversal is not allowed.");
+    return;
+  }
+
+  const resolved = resolveFuelProxyUpstream(pathname);
+  if (!resolved.ok) {
+    res.writeHead(resolved.status, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(resolved.message);
+    return;
+  }
+
+  let currentUrl = resolved.upstreamUrl;
+  let upstreamResp = null;
+  try {
+    for (let hop = 0; hop <= FUEL_MAX_REDIRECTS; hop++) {
+      const resp = await fetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        headers: {
+          Accept: "*/*",
+          "User-Agent": "gzweb-serverless-fuel-proxy/1.0",
+        },
+      });
+      if (
+        resp.status === 301 ||
+        resp.status === 302 ||
+        resp.status === 303 ||
+        resp.status === 307 ||
+        resp.status === 308
+      ) {
+        const loc = resp.headers.get("location");
+        if (!loc || hop === FUEL_MAX_REDIRECTS) {
+          upstreamResp = resp;
+          break;
+        }
+        const next = new URL(loc, FUEL_UPSTREAM_ORIGIN);
+        if (
+          next.origin !== FUEL_UPSTREAM_ORIGIN ||
+          !next.pathname.startsWith("/1.0/")
+        ) {
+          res.writeHead(403, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Cache-Control": "no-store",
+          });
+          res.end("Forbidden: disallowed upstream redirect.");
+          return;
+        }
+        currentUrl = next.toString();
+        continue;
+      }
+      upstreamResp = resp;
+      break;
+    }
+  } catch (err) {
+    res.writeHead(502, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(`Upstream Fuel fetch failed: ${err && err.message ? err.message : String(err)}`);
+    return;
+  }
+
+  if (!upstreamResp) {
+    res.writeHead(502, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end("Bad Gateway: too many Fuel redirects.");
+    return;
+  }
+
+  const outHeaders = {
+    "Cross-Origin-Resource-Policy": "cross-origin",
+    "Access-Control-Allow-Origin": "*",
+    "Cache-Control": upstreamResp.ok ? "public, max-age=3600" : "no-store",
+  };
+  const wasCompressed = Boolean(upstreamResp.headers.get("content-encoding"));
+  for (const h of [
+    "content-type",
+    "etag",
+    "last-modified",
+    "x-ign-resource-version",
+  ]) {
+    const val = upstreamResp.headers.get(h);
+    if (val) outHeaders[h] = val;
+  }
+  if (!wasCompressed) {
+    const cl = upstreamResp.headers.get("content-length");
+    if (cl) outHeaders["content-length"] = cl;
+  }
+
+  res.writeHead(upstreamResp.status, outHeaders);
+  if (upstreamResp.body) {
+    Readable.fromWeb(upstreamResp.body).pipe(res);
+  } else {
+    res.end();
+  }
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -395,6 +603,13 @@ const server = http.createServer((req, res) => {
         : "/demo/serverless_gazebo.html",
     });
     res.end();
+    return;
+  }
+
+  // COEP-safe Gazebo Fuel proxy (active in BOTH dev mode AND --site-dir --no-resolve-api,
+  // mirroring netlify/edge-functions/fuel-proxy.ts 1:1).
+  if (pathname.startsWith("/api/fuel/")) {
+    void handleFuelProxyRequest(req, res, rawUrl, pathname);
     return;
   }
 

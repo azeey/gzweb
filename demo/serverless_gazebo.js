@@ -2,8 +2,10 @@ import {
   buildSceneHierarchy,
   filterSceneTree,
   installVirtualAssetFetchInterceptor,
+  loadFuelWorld,
   loadZippedWorld,
   parseCameraPoseParam,
+  parseFuelUri,
   RENDERER_FEATURE,
   SERVERLESS_WORLD_PRESETS,
   ServerlessGazebo,
@@ -169,16 +171,22 @@ function parseQueryConfig() {
       ? "filament"
       : "bevy";
 
-  const rawWorld = (params.get("world") || "shapes").toLowerCase();
+  const fuelUri = (params.get("fuel") || "").trim();
+  const hasExplicitWorld = params.has("world");
+  const rawWorld = (
+    params.get("world") || (fuelUri && !hasExplicitWorld ? "shapes" : "shapes")
+  ).toLowerCase();
   const presetKey =
-    rawWorld in SERVERLESS_WORLD_PRESETS
-      ? rawWorld
-      : rawWorld === "mobile_robot_sensors"
-        ? "mobile_robot"
-        : rawWorld === "warehouse_intralogistics" ||
-            rawWorld === "01_warehouse_intralogistics"
-          ? "warehouse"
-          : "shapes";
+    fuelUri && !hasExplicitWorld
+      ? "shapes"
+      : rawWorld in SERVERLESS_WORLD_PRESETS
+        ? rawWorld
+        : rawWorld === "mobile_robot_sensors"
+          ? "mobile_robot"
+          : rawWorld === "warehouse_intralogistics" ||
+              rawWorld === "01_warehouse_intralogistics"
+            ? "warehouse"
+            : "shapes";
   const preset = SERVERLESS_WORLD_PRESETS[presetKey];
 
   const rawQuality = (params.get("quality") || "medium").toLowerCase();
@@ -190,6 +198,7 @@ function parseQueryConfig() {
     renderer,
     presetKey,
     preset,
+    fuelUri,
     quality,
     workerUrl: params.get("worker") || "/wasm_sim/gz_sim_worker.js",
     wasmPkgUrl: params.get("pkg") || "/pkg",
@@ -197,7 +206,12 @@ function parseQueryConfig() {
     assetBaseUrl: params.get("assets") || window.location.origin,
     envMapUrl: params.get("env") ?? preset.envMapUrl ?? "",
     sdfUrl: params.get("sdf") || preset.sdfUrl,
-    paused: params.get("paused") === "1" || params.get("paused") === "true",
+    paused:
+      params.get("paused") === "1" ||
+      params.get("paused") === "true" ||
+      Boolean(fuelUri),
+    explicitPaused:
+      params.get("paused") === "1" || params.get("paused") === "true",
     camPose:
       parseCameraPoseParam(params.get("cam")) ??
       parseCameraPoseParam(preset.cameraPose),
@@ -214,6 +228,13 @@ const el = {
   aboutModal: document.getElementById("about-modal"),
   btnGazeboAbout: document.getElementById("btn-gazebo-about"),
   btnCloseAbout: document.getElementById("btn-close-about"),
+  fuelModal: document.getElementById("fuel-modal"),
+  btnFuelUri: document.getElementById("btn-fuel-uri"),
+  btnCloseFuel: document.getElementById("btn-close-fuel"),
+  fuelForm: document.getElementById("fuel-form"),
+  inputFuelUri: document.getElementById("input-fuel-uri"),
+  btnFuelLoad: document.getElementById("btn-fuel-load"),
+  fuelChips: Array.from(document.querySelectorAll(".fuel-chip")),
   btnUploadZip: document.getElementById("btn-upload-zip"),
   inputUploadZip: document.getElementById("input-upload-zip"),
   watermarkText: document.getElementById("watermark-text"),
@@ -334,17 +355,29 @@ if (el.watermarkText) {
 
 let activeWorldKey = cfg.presetKey;
 let activeCustomLabel = "";
+let activeFuelUri = "";
 let lastUploadResult = null;
+let lastFuelResult = null;
 let isSwitchingRenderer = false;
 let cachedEntities = [];
 let cachedSceneTree = [];
 let lastTreeDigest = "";
+let lastSettingsDigest = "";
 let selectedEntityId = null;
 let selectedTreeKey = null;
 let isSliderDragging = false;
+let worldHasSensors = false;
+let sensorsUserOverride = null; // null = auto world default, true = user ON, false = user OFF
+let sensorsVisible = false;
 const expandedTreeKeys = new Set();
 const initializedExpandWorld = new Set();
 const sensorCounts = { rgb: 0, depth: 0, lidar: 0 };
+
+function setTextIfChanged(node, value) {
+  if (node && node.textContent !== value) {
+    node.textContent = value;
+  }
+}
 
 function showToast(message, kind = "info", durationMs = 6500) {
   if (!el.toastContainer || !message) return;
@@ -377,6 +410,20 @@ function setAboutOpen(open) {
   el.aboutModal.classList.toggle("hidden", !open);
 }
 
+function setFuelModalOpen(open) {
+  if (!el.fuelModal) return;
+  el.fuelModal.classList.toggle("hidden", !open);
+  if (open && el.inputFuelUri) {
+    if (!el.inputFuelUri.value && activeFuelUri) {
+      el.inputFuelUri.value = activeFuelUri;
+    }
+    setTimeout(() => {
+      el.inputFuelUri?.focus();
+      el.inputFuelUri?.select();
+    }, 20);
+  }
+}
+
 if (el.btnGazeboAbout) {
   el.btnGazeboAbout.addEventListener("click", () => setAboutOpen(true));
 }
@@ -386,6 +433,17 @@ if (el.btnCloseAbout) {
 if (el.aboutModal) {
   el.aboutModal.addEventListener("click", (ev) => {
     if (ev.target === el.aboutModal) setAboutOpen(false);
+  });
+}
+if (el.btnFuelUri) {
+  el.btnFuelUri.addEventListener("click", () => setFuelModalOpen(true));
+}
+if (el.btnCloseFuel) {
+  el.btnCloseFuel.addEventListener("click", () => setFuelModalOpen(false));
+}
+if (el.fuelModal) {
+  el.fuelModal.addEventListener("click", (ev) => {
+    if (ev.target === el.fuelModal) setFuelModalOpen(false);
   });
 }
 
@@ -429,15 +487,17 @@ function computeLoadingSnapshot(stats) {
   }
 
   const worldLabel =
-    activeWorldKey === "__uploaded__"
-      ? activeCustomLabel || "Uploaded World"
-      : activeWorldKey === "warehouse"
-        ? "Warehouse"
-        : activeWorldKey === "damaged_helmet"
-          ? "Damaged Helmet"
-          : activeWorldKey === "mobile_robot"
-            ? "Mobile Robot"
-            : "Shapes";
+    activeWorldKey === "__fuel__"
+      ? activeCustomLabel || "Fuel World"
+      : activeWorldKey === "__uploaded__"
+        ? activeCustomLabel || "Uploaded World"
+        : activeWorldKey === "warehouse"
+          ? "Warehouse"
+          : activeWorldKey === "damaged_helmet"
+            ? "Damaged Helmet"
+            : activeWorldKey === "mobile_robot"
+              ? "Mobile Robot"
+              : "Shapes";
 
   const engineLabel = isFilament ? "Filament WebGL2" : "Bevy WebGPU";
   const meshes = stats ? stats.meshCount || 0 : 0;
@@ -614,20 +674,54 @@ function formatVec3(v) {
   return `${v[0].toFixed(2)}, ${v[1].toFixed(2)}, ${v[2].toFixed(2)}`;
 }
 
-function setSensorsVisible(visible) {
-  el.sensorDock.classList.toggle("hidden", !visible);
-  el.btnToggleSensors.classList.toggle("active", visible);
+function syncSensorsToggleButton() {
+  if (!el.btnToggleSensors) return;
+  const active = worldHasSensors && sensorsVisible;
+  el.btnToggleSensors.disabled = !worldHasSensors;
+  el.btnToggleSensors.classList.toggle("active", active);
+  el.btnToggleSensors.setAttribute("aria-pressed", String(active));
+  el.btnToggleSensors.title = !worldHasSensors
+    ? "No sensors in this world (try Mobile Robot or Warehouse)"
+    : active
+      ? "Hide Sensors & pause sensor rendering"
+      : "Show Sensors & resume sensor rendering";
 }
 
-function updateWorldUi(presetKey) {
+function setSensorsVisible(visible, opts = {}) {
+  const syncWorker = opts.syncWorker !== false;
+  sensorsVisible = Boolean(visible);
+  el.sensorDock.classList.toggle("hidden", !sensorsVisible);
+  el.sensorDock.setAttribute("aria-hidden", String(!sensorsVisible));
+  syncSensorsToggleButton();
+  if (syncWorker && typeof app !== "undefined" && app) {
+    // When a sensor world is toggled OFF, disable worker SensorBatchTrigger RPCs
+    // so GPU/CPU sensor cost drops to 0%; on sensorless/unknown worlds leave enabled
+    // so uploaded/Fuel worlds with cameras/lidars auto-discover cleanly.
+    app.setSensorsEnabled(worldHasSensors ? sensorsVisible : true);
+  }
+}
+
+function resetSensorPreviewPlaceholders() {
+  sensorCounts.rgb = 0;
+  sensorCounts.depth = 0;
+  sensorCounts.lidar = 0;
+  setTextIfChanged(el.rgbMeta, "waiting…");
+  setTextIfChanged(el.depthMeta, "waiting…");
+  setTextIfChanged(el.lidarMeta, "waiting…");
+}
+
+function updateWorldUi(presetKey, syncWorker = true) {
   const preset = SERVERLESS_WORLD_PRESETS[presetKey];
   const hasSensors = Boolean(preset && preset.hasSensors);
   const hasDiffDrive = Boolean(preset && preset.hasDiffDrive);
+  worldHasSensors = hasSensors;
+  sensorsUserOverride = null;
+  resetSensorPreviewPlaceholders();
   el.teleopSection.classList.toggle("hidden", !hasDiffDrive);
   if (el.pluginsSection) {
     el.pluginsSection.classList.toggle("hidden", !hasDiffDrive);
   }
-  setSensorsVisible(hasSensors);
+  setSensorsVisible(hasSensors, { syncWorker });
 }
 
 function renderPluginsCard(plugins) {
@@ -691,7 +785,7 @@ function triggerDemoGoal() {
   app.sendDriveGoal(g[0], g[1], g[2]);
 }
 
-updateWorldUi(cfg.presetKey);
+updateWorldUi(cfg.presetKey, false);
 
 // ---------------------------------------------------------------------------
 // 4. Sensor Canvas Renderers (RGB, Depth Turbo Colormap, 3D Lidar BEV Radar)
@@ -711,8 +805,8 @@ function turboColor(t) {
   return [r, g, b];
 }
 
-function drawRgbFrame(frame) {
-  sensorCounts.rgb++;
+function drawRgbFrame(frame, countFrame = true) {
+  if (countFrame) sensorCounts.rgb++;
   const canvas = el.rgbCanvas;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -737,11 +831,11 @@ function drawRgbFrame(frame) {
     }
   }
   ctx.putImageData(img, 0, 0);
-  el.rgbMeta.textContent = `${frame.width}×${frame.height} #${sensorCounts.rgb}`;
+  setTextIfChanged(el.rgbMeta, `${frame.width}×${frame.height} #${sensorCounts.rgb}`);
 }
 
-function drawDepthFrame(frame) {
-  sensorCounts.depth++;
+function drawDepthFrame(frame, countFrame = true) {
+  if (countFrame) sensorCounts.depth++;
   const canvas = el.depthCanvas;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -778,11 +872,11 @@ function drawDepthFrame(frame) {
     }
   }
   ctx.putImageData(img, 0, 0);
-  el.depthMeta.textContent = `${frame.width}×${frame.height} (${valid} px)`;
+  setTextIfChanged(el.depthMeta, `${frame.width}×${frame.height} (${valid} px)`);
 }
 
-function drawLidarFrame(frame) {
-  sensorCounts.lidar++;
+function drawLidarFrame(frame, countFrame = true) {
+  if (countFrame) sensorCounts.lidar++;
   const canvas = el.lidarCanvas;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -850,7 +944,36 @@ function drawLidarFrame(frame) {
   ctx.arc(cx, cy, 3, 0, Math.PI * 2);
   ctx.fill();
 
-  el.lidarMeta.textContent = `${frame.hitCount} hits #${sensorCounts.lidar}`;
+  setTextIfChanged(el.lidarMeta, `${frame.hitCount} hits #${sensorCounts.lidar}`);
+}
+
+function repaintLatestSensorFrames() {
+  if (!sensorsVisible || typeof app === "undefined" || !app) return;
+  const rgb = app.getLatestRgbFrame();
+  if (rgb) drawRgbFrame(rgb, false);
+  const depth = app.getLatestDepthFrame();
+  if (depth) drawDepthFrame(depth, false);
+  const lidar = app.getLatestLidarFrame();
+  if (lidar) drawLidarFrame(lidar, false);
+}
+
+function handleIncomingSensorFrame(kind, frame) {
+  if (!worldHasSensors) {
+    worldHasSensors = true;
+    syncSensorsToggleButton();
+  }
+  if (sensorsUserOverride === null && !sensorsVisible) {
+    setSensorsVisible(true, { syncWorker: false });
+  }
+  if (!sensorsVisible) {
+    // User explicitly toggled Sensors OFF — never re-open #sensor-dock and
+    // skip expensive 2D canvas drawing while hidden.
+    sensorCounts[kind]++;
+    return;
+  }
+  if (kind === "rgb") drawRgbFrame(frame, true);
+  else if (kind === "depth") drawDepthFrame(frame, true);
+  else if (kind === "lidar") drawLidarFrame(frame, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,46 +1282,50 @@ const app = new ServerlessGazebo({
   onDriveGoal: (goal) => renderNavGoal(goal),
   onStats: (st) => {
     const rtfPct = `${(st.rtf * 100).toFixed(1)}%`;
-    el.valRtf.textContent = rtfPct;
-    el.valSimTime.textContent = `${st.simTime.toFixed(2)}s`;
-    el.statRtf.textContent = rtfPct;
+    setTextIfChanged(el.valRtf, rtfPct);
+    setTextIfChanged(el.valSimTime, `${st.simTime.toFixed(2)}s`);
+    setTextIfChanged(el.statRtf, rtfPct);
   },
-  onRgbFrame: (frame) => {
-    if (el.sensorDock.classList.contains("hidden")) {
-      setSensorsVisible(true);
-    }
-    drawRgbFrame(frame);
-  },
-  onDepthFrame: (frame) => {
-    if (el.sensorDock.classList.contains("hidden")) {
-      setSensorsVisible(true);
-    }
-    drawDepthFrame(frame);
-  },
-  onLidarFrame: (frame) => {
-    if (el.sensorDock.classList.contains("hidden")) {
-      setSensorsVisible(true);
-    }
-    drawLidarFrame(frame);
-  },
+  onRgbFrame: (frame) => handleIncomingSensorFrame("rgb", frame),
+  onDepthFrame: (frame) => handleIncomingSensorFrame("depth", frame),
+  onLidarFrame: (frame) => handleIncomingSensorFrame("lidar", frame),
 });
 
 // ---------------------------------------------------------------------------
 // 7. Client-Side Zipped .sdf + Assets Upload (Button + Drag-and-Drop)
 // ---------------------------------------------------------------------------
 
-function upsertUploadedWorldOption(worldName) {
-  let opt = el.worldSelect.querySelector('option[value="__uploaded__"]');
+function upsertCustomWorldOption(value, label) {
+  let opt = el.worldSelect.querySelector(`option[value="${value}"]`);
   if (!opt) {
     opt = document.createElement("option");
-    opt.value = "__uploaded__";
+    opt.value = value;
     el.worldSelect.appendChild(opt);
   }
-  opt.textContent = `Uploaded: ${worldName}`;
-  el.worldSelect.value = "__uploaded__";
+  opt.textContent = label;
+  el.worldSelect.value = value;
+}
+
+function resetUiForCustomWorldLoad() {
+  worldHasSensors = false;
+  sensorsUserOverride = null;
+  resetSensorPreviewPlaceholders();
+  el.teleopSection.classList.add("hidden");
+  if (el.pluginsSection) el.pluginsSection.classList.add("hidden");
+  setSensorsVisible(false, { syncWorker: false });
+  app.setSensorsEnabled(true);
+  renderPluginsCard([]);
+  renderNavGoal(null);
+  renderOdom(null);
+  renderCmdVel(null);
+  cachedSceneTree = [];
+  cachedEntities = [];
+  lastTreeDigest = "";
+  renderEntityTree(true);
 }
 
 async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
+  activeFuelUri = "";
   activeCustomLabel = fileName.replace(/\.zip$/i, "");
   resetLoadingOverlay("__uploaded__", "upload");
   progressState.customStage = `Extracting ${fileName}…`;
@@ -1212,26 +1339,15 @@ async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
       onProgress: (stage, detail) => {
         progressState.customStage = stage;
         progressState.customDetail = detail || "";
-        progressState.maxPct = Math.min(72, progressState.maxPct + 12);
+        progressState.maxPct = Math.min(72, progressState.maxPct + 8);
         renderLoadingOverlay();
       },
     });
 
     lastUploadResult = loaded;
     activeCustomLabel = loaded.worldName;
-    upsertUploadedWorldOption(loaded.worldName);
-
-    el.teleopSection.classList.add("hidden");
-    if (el.pluginsSection) el.pluginsSection.classList.add("hidden");
-    setSensorsVisible(false);
-    renderPluginsCard([]);
-    renderNavGoal(null);
-    renderOdom(null);
-    renderCmdVel(null);
-    cachedSceneTree = [];
-    cachedEntities = [];
-    lastTreeDigest = "";
-    renderEntityTree(true);
+    upsertCustomWorldOption("__uploaded__", `Uploaded: ${loaded.worldName}`);
+    resetUiForCustomWorldLoad();
 
     progressState.phase = "world";
     progressState.customStage = "";
@@ -1245,14 +1361,19 @@ async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
       cameraPose: loaded.cameraPose,
       virtualFiles: loaded.virtualFiles,
       warnings: loaded.warnings,
+      paused: cfg.explicitPaused,
     });
 
-    const convSummary =
-      loaded.convertedMeshes.length > 0
-        ? ` (${loaded.convertedMeshes.length} Collada/OBJ converted to GLB)`
-        : "";
+    const parts = [];
+    if (loaded.fetchedFuelModels && loaded.fetchedFuelModels.length > 0) {
+      parts.push(`${loaded.fetchedFuelModels.length} Fuel include(s)`);
+    }
+    if (loaded.convertedMeshes.length > 0) {
+      parts.push(`${loaded.convertedMeshes.length} converted to GLB`);
+    }
+    const extra = parts.length > 0 ? ` (${parts.join(", ")})` : "";
     showToast(
-      `Loaded "${loaded.worldName}" locally${convSummary} — ${loaded.assetCount} asset(s).`,
+      `Loaded "${loaded.worldName}" locally${extra} — ${loaded.assetCount} asset(s).`,
       "info",
       5500,
     );
@@ -1264,6 +1385,123 @@ async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
     showToast(`Upload failed: ${msg}`, "error", 9000);
     throw err;
   }
+}
+
+function waitForWorkerReady(timeoutMs = 10000) {
+  if (app.getStatus() === "ready") {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      unsub();
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    const unsub = app.getTransport().onReady(done);
+    if (app.getStatus() === "ready") done();
+  });
+}
+
+async function handleFuelUriLoad(rawUri) {
+  const trimmed = String(rawUri || "").trim();
+  const parsed = parseFuelUri(trimmed);
+  if (!parsed) {
+    const msg =
+      "Invalid Gazebo Fuel URI. Use https://fuel.gazebosim.org/1.0/<owner>/<models|worlds>/<name> or https://app.gazebosim.org/<owner>/fuel/<models|worlds>/<name>.";
+    showToast(msg, "error", 7500);
+    throw new Error(msg);
+  }
+
+  setFuelModalOpen(false);
+  activeFuelUri = parsed.canonicalUri;
+  activeCustomLabel = parsed.name;
+  resetLoadingOverlay("__fuel__", "upload");
+  progressState.customStage = `Fetching Fuel ${parsed.type === "worlds" ? "world" : "model"} "${parsed.name}"…`;
+  progressState.customDetail = `${parsed.owner}/${parsed.name}`;
+  renderLoadingOverlay();
+
+  try {
+    const loaded = await loadFuelWorld(trimmed, {
+      converterModuleUrl: "/dist/gzweb-mesh-converter.module.js",
+      onProgress: (stage, detail) => {
+        progressState.customStage = stage;
+        progressState.customDetail = detail || "";
+        progressState.maxPct = Math.min(76, progressState.maxPct + 5);
+        renderLoadingOverlay();
+      },
+    });
+
+    lastFuelResult = loaded;
+    lastUploadResult = loaded;
+    activeCustomLabel = parsed.name;
+    upsertCustomWorldOption("__fuel__", `Fuel: ${parsed.name}`);
+    resetUiForCustomWorldLoad();
+
+    progressState.phase = "world";
+    progressState.customStage = "";
+    progressState.maxPct = Math.max(progressState.maxPct, 78);
+    renderLoadingOverlay();
+
+    await waitForWorkerReady();
+
+    await app.loadCustomWorld({
+      worldName: loaded.worldName,
+      sdfXml: loaded.sdfXml,
+      envMapUrl: loaded.envMapUrl,
+      cameraPose: loaded.cameraPose,
+      virtualFiles: loaded.virtualFiles,
+      warnings: loaded.warnings,
+      paused: cfg.explicitPaused,
+    });
+
+    const parts = [];
+    if (loaded.fetchedModels.length > 0) {
+      parts.push(`${loaded.fetchedModels.length} Fuel model(s)`);
+    }
+    if (loaded.deduplicatedIncludes > 0) {
+      parts.push(`${loaded.deduplicatedIncludes} deduped`);
+    }
+    if (loaded.convertedMeshes.length > 0) {
+      parts.push(`${loaded.convertedMeshes.length} GLB`);
+    }
+    const extra = parts.length > 0 ? ` (${parts.join(", ")})` : "";
+    showToast(
+      `Loaded Fuel "${parsed.name}"${extra} — ${loaded.assetCount} asset(s).`,
+      "info",
+      6000,
+    );
+    return loaded;
+  } catch (err) {
+    dismissLoadingOverlay();
+    const msg = err && err.message ? err.message : String(err);
+    console.error("Gazebo Fuel load failed:", err);
+    showToast(`Fuel load failed: ${msg}`, "error", 9500);
+    throw err;
+  }
+}
+
+if (el.fuelForm && el.inputFuelUri) {
+  el.fuelForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const uri = (el.inputFuelUri.value || "").trim();
+    if (!uri) return;
+    void handleFuelUriLoad(uri).catch(() => {});
+  });
+}
+
+if (el.fuelChips && el.fuelChips.length > 0) {
+  el.fuelChips.forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const uri = chip.dataset.fuelUri;
+      if (!uri) return;
+      if (el.inputFuelUri) el.inputFuelUri.value = uri;
+      void handleFuelUriLoad(uri).catch(() => {});
+    });
+  });
 }
 
 async function handleZipFileUpload(file) {
@@ -1326,11 +1564,15 @@ window.addEventListener("drop", (ev) => {
 // 8. HUD Sync, Renderer Switching & Event Wiring
 // ---------------------------------------------------------------------------
 
-function syncSettingsHud() {
+function syncSettingsHud(force = false) {
   const scene = app.getScene();
   if (!scene) return;
   const s = scene.getRendererSettings();
   if (!s) return;
+
+  const digest = `${s.tier}|${s.ibl}|${s.shadows}|${s.bloom}|${s.agx}|${s.ssao}|${s.msaa}|${s.gi}|${s.supportedFeatures}|${s.exposureEv.toFixed(1)}|${Math.round(s.iblIntensity)}|${isSliderDragging}`;
+  if (!force && digest === lastSettingsDigest) return;
+  lastSettingsDigest = digest;
 
   el.tierButtons.forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tier === s.tier);
@@ -1364,10 +1606,12 @@ function syncSettingsHud() {
   }
 
   if (!isSliderDragging) {
-    el.sliderExposure.value = s.exposureEv.toFixed(1);
-    el.valExposure.textContent = s.exposureEv.toFixed(1);
-    el.sliderIbl.value = String(Math.round(s.iblIntensity));
-    el.valIbl.textContent = String(Math.round(s.iblIntensity));
+    const expStr = s.exposureEv.toFixed(1);
+    const iblStr = String(Math.round(s.iblIntensity));
+    if (el.sliderExposure.value !== expStr) el.sliderExposure.value = expStr;
+    setTextIfChanged(el.valExposure, expStr);
+    if (el.sliderIbl.value !== iblStr) el.sliderIbl.value = iblStr;
+    setTextIfChanged(el.valIbl, iblStr);
   }
 }
 
@@ -1376,19 +1620,22 @@ function syncStatsHud() {
   if (!scene) return;
   const st = scene.getLiveStats();
   if (st) {
-    el.statFps.textContent = st.fps > 0 ? st.fps.toFixed(1) : "—";
-    el.statMs.textContent = st.frameMs > 0 ? `${st.frameMs.toFixed(1)} ms` : "—";
-    el.statVisuals.textContent = String(st.visualCount);
-    el.statMeshes.textContent = String(st.meshCount);
-    el.statLights.textContent = String(st.lightCount);
+    setTextIfChanged(el.statFps, st.fps > 0 ? st.fps.toFixed(1) : "—");
+    setTextIfChanged(el.statMs, st.frameMs > 0 ? `${st.frameMs.toFixed(1)} ms` : "—");
+    setTextIfChanged(el.statVisuals, String(st.visualCount));
+    setTextIfChanged(el.statMeshes, String(st.meshCount));
+    setTextIfChanged(el.statLights, String(st.lightCount));
     if (st.width > 0 && st.height > 0) {
-      el.statRes.textContent = `${st.width}×${st.height}`;
+      setTextIfChanged(el.statRes, `${st.width}×${st.height}`);
     }
     checkLoadingCompletion(st);
   }
   const hdr = app.getSabHeader();
   if (hdr) {
-    el.statSab.textContent = `SAB tx:${hdr.simToRenNotifySeq} rx:${hdr.renToSimNotifySeq}`;
+    setTextIfChanged(
+      el.statSab,
+      `SAB tx:${hdr.simToRenNotifySeq} rx:${hdr.renToSimNotifySeq}`,
+    );
   }
 }
 
@@ -1423,15 +1670,24 @@ function buildRendererSwitchUrl(nextRenderer) {
   const selectedWorld =
     rawSel in SERVERLESS_WORLD_PRESETS ? rawSel : cfg.presetKey;
   nextUrl.searchParams.set("renderer", target);
-  nextUrl.searchParams.set("world", selectedWorld);
   const activeTier = el.tierButtons.find((b) => b.classList.contains("active"));
   if (activeTier && activeTier.dataset.tier) {
     nextUrl.searchParams.set("quality", activeTier.dataset.tier);
   }
-  if (selectedWorld !== cfg.presetKey) {
+  if (activeWorldKey === "__fuel__" && activeFuelUri) {
+    nextUrl.searchParams.set("fuel", activeFuelUri);
+    nextUrl.searchParams.delete("world");
     nextUrl.searchParams.delete("env");
     nextUrl.searchParams.delete("sdf");
     nextUrl.searchParams.delete("cam");
+  } else {
+    nextUrl.searchParams.delete("fuel");
+    nextUrl.searchParams.set("world", selectedWorld);
+    if (selectedWorld !== cfg.presetKey) {
+      nextUrl.searchParams.delete("env");
+      nextUrl.searchParams.delete("sdf");
+      nextUrl.searchParams.delete("cam");
+    }
   }
   return nextUrl.toString();
 }
@@ -1472,8 +1728,9 @@ if (el.btnFallbackFilament) {
 
 el.worldSelect.addEventListener("change", () => {
   const key = el.worldSelect.value;
-  if (key === "__uploaded__") return;
-  updateWorldUi(key);
+  if (key === "__uploaded__" || key === "__fuel__") return;
+  activeFuelUri = "";
+  updateWorldUi(key, true);
   resetLoadingOverlay(key, "world");
   renderPluginsCard([]);
   renderNavGoal(null);
@@ -1563,8 +1820,13 @@ el.btnToggleTree.addEventListener("click", () => {
   document.body.classList.toggle("tree-collapsed", hidden);
 });
 el.btnToggleSensors.addEventListener("click", () => {
-  const isHidden = el.sensorDock.classList.contains("hidden");
-  setSensorsVisible(isHidden);
+  if (!worldHasSensors) return;
+  const next = !sensorsVisible;
+  sensorsUserOverride = next;
+  setSensorsVisible(next, { syncWorker: true });
+  if (next) {
+    repaintLatestSensorFrames();
+  }
 });
 el.btnToggleHud.addEventListener("click", () => {
   const hidden = el.hudPanel.classList.toggle("hidden");
@@ -1686,9 +1948,15 @@ function isTypingInField() {
 }
 
 window.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && el.aboutModal && !el.aboutModal.classList.contains("hidden")) {
-    setAboutOpen(false);
-    return;
+  if (ev.key === "Escape") {
+    if (el.fuelModal && !el.fuelModal.classList.contains("hidden")) {
+      setFuelModalOpen(false);
+      return;
+    }
+    if (el.aboutModal && !el.aboutModal.classList.contains("hidden")) {
+      setAboutOpen(false);
+      return;
+    }
   }
   if (isTypingInField()) return;
   if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
@@ -1783,7 +2051,7 @@ async function boot() {
   try {
     resetLoadingOverlay(cfg.presetKey, "boot");
     await app.boot();
-    syncSettingsHud();
+    syncSettingsHud(true);
     syncStatsHud();
   } catch (err) {
     console.error("ServerlessGazebo boot failed:", err);
@@ -1797,17 +2065,24 @@ async function boot() {
   }
 
   setInterval(() => {
-    if (!app.isBooted()) return;
+    if (!app.isBooted() || document.hidden) return;
     syncStatsHud();
     syncSettingsHud();
   }, 250);
 
   setInterval(() => {
+    if (document.hidden) return;
     const scene = app.getScene();
     if (!scene || !scene.isMounted()) return;
     cachedEntities = scene.getSceneEntities();
     renderEntityTree();
   }, 1000);
+
+  if (cfg.fuelUri) {
+    if (el.inputFuelUri) el.inputFuelUri.value = cfg.fuelUri;
+    // Surface Fuel fetch/parse errors via Fuel toast without blaming WebGPU/WebGL2 boot.
+    void handleFuelUriLoad(cfg.fuelUri).catch(() => {});
+  }
 }
 
 window.__gzServerlessDemo = {
@@ -1818,13 +2093,24 @@ window.__gzServerlessDemo = {
   buildRendererSwitchUrl,
   uploadZipBuffer: handleZipBufferUpload,
   uploadZipFile: handleZipFileUpload,
+  loadFuelUri: handleFuelUriLoad,
+  openFuelModal: () => setFuelModalOpen(true),
   getLastUploadResult: () => lastUploadResult,
+  getLastFuelResult: () => lastFuelResult,
+  isSensorsVisible: () => sensorsVisible,
+  isSensorsEnabled: () => app.isSensorsEnabled(),
+  setSensorsVisible: (v) => {
+    sensorsUserOverride = Boolean(v);
+    setSensorsVisible(Boolean(v), { syncWorker: true });
+    if (v) repaintLatestSensorFrames();
+  },
   getScene: () => app.getScene(),
   getTransport: () => app.getTransport(),
   loadWorld: (w) => {
     if (w in SERVERLESS_WORLD_PRESETS) {
+      activeFuelUri = "";
       el.worldSelect.value = w;
-      updateWorldUi(w);
+      updateWorldUi(w, true);
       resetLoadingOverlay(w, "world");
       cachedSceneTree = [];
       cachedEntities = [];

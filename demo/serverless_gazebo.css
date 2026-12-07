@@ -119,6 +119,23 @@
   color: #fff;
 }
 
+.fuel-uri-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  font-weight: 600;
+  padding: 4px 9px;
+}
+
+.fuel-uri-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.28);
+  border-color: var(--accent);
+  color: #fff;
+}
+
 /* Fixed-width tabular-nums RTF & Sim Time pill — zero horizontal jitter */
 .rtf-pill {
   display: inline-flex;
@@ -390,6 +407,122 @@ body.hud-collapsed .gz-watermark {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: #7dd3fc;
+}
+
+/* Load from Gazebo Fuel Modal */
+.fuel-card {
+  width: min(560px, 100%);
+  border-color: rgba(56, 189, 248, 0.42);
+}
+
+.fuel-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.fuel-input-row {
+  display: flex;
+  gap: 8px;
+}
+
+.fuel-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--panel-border);
+  background: rgba(15, 23, 42, 0.85);
+  color: #f8fafc;
+  font-size: 12px;
+  outline: none;
+  user-select: text;
+}
+
+.fuel-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2);
+}
+
+.fuel-submit-btn {
+  padding: 0 16px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 129, 19, 0.65);
+  background: var(--gz-orange);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, transform 0.1s;
+}
+
+.fuel-submit-btn:hover:not(:disabled) {
+  background: var(--gz-orange-hover);
+}
+
+.fuel-submit-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.fuel-hint {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.fuel-hint code,
+.about-subtitle code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #7dd3fc;
+}
+
+.fuel-examples-section {
+  padding-top: 10px;
+  border-top: 1px solid var(--panel-border);
+}
+
+.fuel-chips {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.fuel-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--panel-border);
+  background: rgba(30, 41, 59, 0.62);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.14s, border-color 0.14s, transform 0.1s;
+}
+
+.fuel-chip:hover {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.fuel-chip:active {
+  transform: scale(0.985);
+}
+
+.fuel-chip-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.fuel-chip-meta {
+  font-size: 10.5px;
+  color: #94a3b8;
 }
 
 /* Full-Viewport Drag-and-Drop .zip Overlay */
@@ -889,6 +1022,10 @@ body.hud-collapsed .toast-container {
   max-width: calc(100vw - 604px);
 }
 
+.sensor-dock.hidden {
+  display: none !important;
+}
+
 .sensor-card {
   display: flex;
   flex-direction: column;
@@ -941,9 +1078,15 @@ body.hud-collapsed .toast-container {
     font-size: 11px;
   }
   .world-select {
-    max-width: 165px;
+    max-width: 150px;
     font-size: 11px;
     padding: 4px 6px;
+  }
+  .upload-zip-btn,
+  .fuel-uri-btn {
+    padding: 4px 7px;
+    font-size: 11px;
+    gap: 4px;
   }
   .sensor-card canvas {
     width: 176px;

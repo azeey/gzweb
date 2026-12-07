@@ -75,6 +75,9 @@ export function parseCameraPoseParam(
 
 let nextCanvasUid = 1;
 
+/** Cap canvas backing-store DPR to 1.5 to cut Retina fragment load by 44%. */
+export const MAX_CANVAS_DPR = 1.5;
+
 function stripTrailingSlash(url: string): string {
   return url.endsWith("/") ? url.slice(0, -1) : url;
 }
@@ -657,7 +660,7 @@ export class BevyWasmScene {
     if (this.rendererKind === "filament" && this.canvas) {
       const dpr =
         typeof window !== "undefined" && window.devicePixelRatio
-          ? Math.min(window.devicePixelRatio, 2)
+          ? Math.min(window.devicePixelRatio, MAX_CANVAS_DPR)
           : 1;
       const pw = Math.max(1, Math.round(w * dpr));
       const ph = Math.max(1, Math.round(h * dpr));
@@ -1125,7 +1128,7 @@ export class BevyWasmScene {
     if (this.rendererKind === "filament") {
       const dpr =
         typeof window !== "undefined" && window.devicePixelRatio
-          ? Math.min(window.devicePixelRatio, 2)
+          ? Math.min(window.devicePixelRatio, MAX_CANVAS_DPR)
           : 1;
       const cw = container.clientWidth || 1280;
       const ch = container.clientHeight || 720;

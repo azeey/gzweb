@@ -203,8 +203,9 @@ describe("FilamentWasmScene & SceneManager filament-wasm backend", () => {
 
     const canvas = scene.getCanvas() as unknown as FakeElement;
     expect(canvas.id).toMatch(/^gz-filament-canvas-\d+$/);
-    expect(canvas.width).toBe(1920);
-    expect(canvas.height).toBe(1080);
+    // Retina DPR=2 is capped to 1.5x (960*1.5=1440, 540*1.5=810) to cut GPU fragment load by 44%
+    expect(canvas.width).toBe(1440);
+    expect(canvas.height).toBe(810);
 
     expect(mockApi.default).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -226,11 +227,11 @@ describe("FilamentWasmScene & SceneManager filament-wasm backend", () => {
       "high",
     );
 
-    // ResizeObserver scales by DPR (2x) for WebGL2 drawing buffer
+    // ResizeObserver scales by capped DPR (1.5x) for WebGL2 drawing buffer
     resizeCallback?.([{ contentRect: { width: 640, height: 360 } }]);
-    expect(canvas.width).toBe(1280);
-    expect(canvas.height).toBe(720);
-    expect(mockApi.set_viewport_size).toHaveBeenCalledWith(1280, 720);
+    expect(canvas.width).toBe(960);
+    expect(canvas.height).toBe(540);
+    expect(mockApi.set_viewport_size).toHaveBeenCalledWith(960, 540);
 
     expect(scene.getRendererSettings()?.backend).toBe("Filament (WebGL2)");
     expect(scene.getLiveStats()?.backend).toBe("Filament (WebGL2)");

@@ -102,8 +102,87 @@
                 <span class="arch-val">Google Filament WebGL2 Wasm &amp; Bevy 0.20 WebGPU Wasm (HDRI IBL, SSAO + TAA, BVH 3D Lidar &amp; RGB-D)</span>
               </div>
               <div class="arch-chip">
-                <span class="arch-label">Client-Side World Upload</span>
-                <span class="arch-val">Upload or drop any zipped <code>.sdf</code> + Collada <code>.dae</code> / <code>.obj</code> / <code>.glb</code> / <code>.stl</code> archive locally</span>
+                <span class="arch-label">Client-Side World Upload &amp; Fuel</span>
+                <span class="arch-val">Load live Gazebo Fuel URIs or drop any zipped <code>.sdf</code> + Collada <code>.dae</code> / <code>.obj</code> / <code>.glb</code> / <code>.stl</code> archive locally</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Load from Gazebo Fuel Modal -->
+      <div id="fuel-modal" class="about-modal fuel-modal hidden" role="dialog" aria-modal="true" aria-labelledby="fuel-title">
+        <div class="about-card fuel-card glass">
+          <div class="about-header">
+            <div class="about-brand-row">
+              <img
+                class="loading-gz-mark"
+                src="./assets/gazebo_mark.svg"
+                alt=""
+                width="20"
+                height="24"
+              />
+              <div>
+                <h2 id="fuel-title">Load from Gazebo Fuel</h2>
+                <div class="about-subtitle">Paste any Fuel model or world URL (including <code>app.gazebosim.org</code>)</div>
+              </div>
+            </div>
+            <button id="btn-close-fuel" class="icon-btn" type="button" title="Close">&times;</button>
+          </div>
+          <div class="about-body">
+            <form id="fuel-form" class="fuel-form">
+              <div class="fuel-input-row">
+                <input
+                  id="input-fuel-uri"
+                  class="fuel-input mono"
+                  type="url"
+                  placeholder="https://fuel.gazebosim.org/1.0/OpenRobotics/models/Forklift"
+                  autocomplete="off"
+                  spellcheck="false"
+                  required
+                />
+                <button id="btn-fuel-load" class="fuel-submit-btn" type="submit">Load</button>
+              </div>
+              <div class="fuel-hint">
+                Supports <code>fuel.gazebosim.org</code>, <code>fuel.ignitionrobotics.org</code>, and <code>app.gazebosim.org</code> links. Nested Fuel <code>&lt;include&gt;</code>s are fetched &amp; deduplicated automatically.
+              </div>
+            </form>
+
+            <div class="fuel-examples-section">
+              <div class="section-label">Quick Examples (Live from Gazebo Fuel)</div>
+              <div class="fuel-chips">
+                <button
+                  class="fuel-chip"
+                  type="button"
+                  data-fuel-uri="https://app.gazebosim.org/OpenRobotics/fuel/models/Construction%20Cone"
+                >
+                  <span class="fuel-chip-title">Construction Cone</span>
+                  <span class="fuel-chip-meta mono">Model · .dae · 608 KB</span>
+                </button>
+                <button
+                  class="fuel-chip"
+                  type="button"
+                  data-fuel-uri="https://fuel.gazebosim.org/1.0/OpenRobotics/models/Forklift"
+                >
+                  <span class="fuel-chip-title">Forklift (PBR)</span>
+                  <span class="fuel-chip-meta mono">Model · .glb · 3.1 MB</span>
+                </button>
+                <button
+                  class="fuel-chip"
+                  type="button"
+                  data-fuel-uri="https://fuel.gazebosim.org/1.0/OpenRobotics/worlds/Test_shapes"
+                >
+                  <span class="fuel-chip-title">Test Shapes World</span>
+                  <span class="fuel-chip-meta mono">World · 2 includes · instant</span>
+                </button>
+                <button
+                  class="fuel-chip"
+                  type="button"
+                  data-fuel-uri="https://fuel.gazebosim.org/1.0/OpenRobotics/worlds/Tugbot%20in%20Warehouse"
+                >
+                  <span class="fuel-chip-title">Tugbot in Warehouse</span>
+                  <span class="fuel-chip-meta mono">World · 26 includes → 7 models</span>
+                </button>
               </div>
             </div>
           </div>
@@ -178,6 +257,19 @@
           </button>
           <input id="input-upload-zip" type="file" accept=".zip,application/zip" class="hidden" />
 
+          <button
+            id="btn-fuel-uri"
+            class="text-btn fuel-uri-btn"
+            type="button"
+            title="Load a model or world directly from Gazebo Fuel URI"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <circle cx="8" cy="8" r="5.8"/>
+              <path d="M2.5 8h11M8 2.2c1.7 1.6 2.6 3.6 2.6 5.8S9.7 12.2 8 13.8C6.3 12.2 5.4 10.2 5.4 8S6.3 3.8 8 2.2z"/>
+            </svg>
+            <span>Fuel URI</span>
+          </button>
+
           <div class="meta-pill mono rtf-pill" id="rtf-pill" title="MuJoCo Real-Time Factor & Sim Time">
             <span class="rtf-label">RTF</span>
             <strong id="val-rtf" class="rtf-val">—</strong>
@@ -190,7 +282,7 @@
           <button id="btn-toggle-tree" class="text-btn active" type="button" title="Toggle Entity Tree">
             Tree
           </button>
-          <button id="btn-toggle-sensors" class="text-btn" type="button" title="Toggle Sensors">
+          <button id="btn-toggle-sensors" class="text-btn" type="button" aria-pressed="false" title="Toggle Sensors">
             Sensors
           </button>
           <button id="btn-toggle-hud" class="text-btn active" type="button" title="Toggle Remote Render Settings">

@@ -19,6 +19,14 @@ export {
 } from "./BevyWasmScene";
 export { FilamentWasmScene } from "./FilamentWasmScene";
 export {
+  FuelUriParts,
+  FuelWorldLoadOptions,
+  isFuelUri,
+  LoadedFuelWorld,
+  loadFuelWorld,
+  parseFuelUri,
+} from "./FuelWorldLoader";
+export {
   LoadedPluginInfo,
   MessagePortLike,
   MessagePortTransport,
@@ -84,6 +92,7 @@ export {
   WorkerLike,
   WorldStats,
 } from "./ServerlessGazebo";
+export { sanitizeColladaXml } from "./SdfAssetPipeline";
 export {
   ConvertedMeshResult,
   expandSdfIncludes,

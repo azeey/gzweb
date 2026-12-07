@@ -2,6 +2,7 @@
 
 [build]
   publish = "netlify-site"
+  edge_functions = "netlify/edge-functions"
 
 [[headers]]
   for = "/*"

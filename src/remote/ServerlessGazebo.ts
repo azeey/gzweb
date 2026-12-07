@@ -149,6 +149,7 @@ export interface WorldStats {
   paused: boolean;
   rtf: number;
   stepSize: number;
+  sensorsEnabled?: boolean;
 }
 
 export interface SensorImageFrame {
@@ -232,6 +233,8 @@ export interface ServerlessGazeboConfig {
   sdfXml?: string;
   /** Start simulation paused. Defaults to `false`. */
   paused?: boolean;
+  /** Initial sensor rendering enabled state (`set_sensors_enabled` on Worker). Defaults to `true`. */
+  sensorsEnabled?: boolean;
   /** Byte size of `sab_control` (default 16 MiB). */
   sabControlBytes?: number;
   /** Byte size of `sab_sensor_pool` (default 64 MiB). */
@@ -338,6 +341,7 @@ export class ServerlessGazebo {
   private status: string = "disconnected";
   private booted: boolean = false;
   private destroyed: boolean = false;
+  private sensorsEnabled: boolean = true;
   private latestStats: WorldStats | null = null;
   private latestRgb: SensorImageFrame | null = null;
   private latestDepth: SensorDepthFrame | null = null;
@@ -371,6 +375,7 @@ export class ServerlessGazebo {
       "",
     );
     this.worldName = config.worldName ?? "shapes";
+    this.sensorsEnabled = config.sensorsEnabled ?? true;
     this.portTransport = new MessagePortTransport();
     this.externalTransport = config.transport ?? null;
   }
@@ -465,6 +470,25 @@ export class ServerlessGazebo {
 
   public getNavTopics(): { cmdPose: string; cmdVel: string } {
     return { cmdPose: this.cmdPoseTopic, cmdVel: this.cmdVelTopic };
+  }
+
+  public isSensorsEnabled(): boolean {
+    return this.sensorsEnabled;
+  }
+
+  /**
+   * Enables or disables GPU/CPU sensor rendering (`SensorBatchTrigger` RPCs)
+   * inside the MuJoCo Wasm Worker. When disabled, sensor CPU/GPU cost drops to 0%.
+   */
+  public setSensorsEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.sensorsEnabled = next;
+    if (this.booted) {
+      this.portTransport.postRaw({
+        type: "set_sensors_enabled",
+        enabled: next,
+      });
+    }
   }
 
   /**
@@ -655,6 +679,7 @@ export class ServerlessGazebo {
           sdfUrl: this.config.sdfUrl,
           assetBaseUrl: this.assetBaseUrl,
           paused: this.config.paused ?? false,
+          sensorsEnabled: this.sensorsEnabled,
         },
         transfer,
       );
@@ -732,6 +757,7 @@ export class ServerlessGazebo {
       sdfUrl: spec.sdfUrl,
       assetBaseUrl: this.assetBaseUrl,
       paused: false,
+      sensorsEnabled: this.sensorsEnabled,
     });
 
     const parsedPose = parseCameraPoseParam(spec.cameraPose);
@@ -785,6 +811,7 @@ export class ServerlessGazebo {
       sdfXml: spec.sdfXml,
       assetBaseUrl: this.assetBaseUrl,
       paused: spec.paused ?? false,
+      sensorsEnabled: this.sensorsEnabled,
       virtualFiles: virtualFilesPayload,
     });
 
@@ -799,8 +826,9 @@ export class ServerlessGazebo {
     this.scene?.setEnvMap(
       spec.envMapUrl ? resolveEnvMapUrl(spec.envMapUrl) : "",
     );
+    const defaultCustomPose = parseCameraPoseParam("5.0 -5.0 3.2 0 0.42 2.356");
     this.applyViewOverrides(
-      parsedPose,
+      parsedPose ?? defaultCustomPose,
       spec.iblIntensity ?? 450,
       spec.exposureEv ?? 9.7,
     );
@@ -1238,6 +1266,12 @@ export class ServerlessGazebo {
       paused: Boolean(data.paused ?? false),
       rtf: Number(data.real_time_factor ?? data.rtf ?? 0),
       stepSize: Number(data.step_size ?? data.stepSize ?? 0.004),
+      sensorsEnabled:
+        typeof data.sensors_enabled === "boolean"
+          ? data.sensors_enabled
+          : typeof data.sensorsEnabled === "boolean"
+            ? data.sensorsEnabled
+            : undefined,
     };
     if (data.plugin_stats && typeof data.plugin_stats === "object") {
       const ps = data.plugin_stats;

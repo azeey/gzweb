@@ -12,6 +12,9 @@ import { ColladaLoader } from "three/examples/jsm/loaders/ColladaLoader";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader";
 import { MTLLoader } from "three/examples/jsm/loaders/MTLLoader";
 import { GLTFExporter } from "three/examples/jsm/exporters/GLTFExporter";
+import { sanitizeColladaXml } from "./SdfAssetPipeline";
+
+export { sanitizeColladaXml };
 
 export interface GazeboAabb {
   min: [number, number, number];
@@ -158,10 +161,11 @@ async function waitForTexturesLoaded(root: THREE.Object3D): Promise<void> {
     const img: any = tex.image;
     if (!img) continue;
     if (typeof HTMLImageElement !== "undefined" && img instanceof HTMLImageElement) {
-      if (img.complete && img.naturalWidth > 0) {
-        if (typeof img.decode === "function") {
+      if (img.complete) {
+        if (img.naturalWidth > 0 && typeof img.decode === "function") {
           waits.push(img.decode().catch(() => {}));
         }
+        // If img.complete && naturalWidth === 0, load already failed; skip waiting.
       } else {
         waits.push(
           new Promise<void>((resolve) => {
@@ -183,6 +187,33 @@ async function waitForTexturesLoaded(root: THREE.Object3D): Promise<void> {
   }
 }
 
+function validTextureOrNull(tex: any): THREE.Texture | null {
+  if (!tex || !tex.isTexture) return null;
+  const img: any = tex.image;
+  if (!img) return null;
+  if (typeof HTMLImageElement !== "undefined" && img instanceof HTMLImageElement) {
+    return img.complete && img.naturalWidth > 0 && img.naturalHeight > 0
+      ? (tex as THREE.Texture)
+      : null;
+  }
+  const w = Number(img.width ?? img.videoWidth ?? 0);
+  const h = Number(img.height ?? img.videoHeight ?? 0);
+  return w > 0 && h > 0 ? (tex as THREE.Texture) : null;
+}
+
+const STANDARD_TEX_SLOTS = [
+  "map",
+  "normalMap",
+  "bumpMap",
+  "emissiveMap",
+  "roughnessMap",
+  "metalnessMap",
+  "aoMap",
+  "alphaMap",
+  "lightMap",
+  "envMap",
+] as const;
+
 function upgradeMaterialsToStandard(root: THREE.Object3D): void {
   const converted = new Map<THREE.Material, THREE.Material>();
 
@@ -192,6 +223,12 @@ function upgradeMaterialsToStandard(root: THREE.Object3D): void {
 
     if ((mat as any).isMeshStandardMaterial) {
       const sm = mat as THREE.MeshStandardMaterial;
+      for (const slot of STANDARD_TEX_SLOTS) {
+        const cur = (sm as any)[slot];
+        if (cur && !validTextureOrNull(cur)) {
+          (sm as any)[slot] = null;
+        }
+      }
       if (sm.map) sm.map.encoding = THREE.sRGBEncoding;
       if (sm.emissiveMap) sm.emissiveMap.encoding = THREE.sRGBEncoding;
       converted.set(mat, sm);
@@ -210,11 +247,15 @@ function upgradeMaterialsToStandard(root: THREE.Object3D): void {
     const std = new THREE.MeshStandardMaterial({
       name: src.name || "",
       color: src.color ? src.color.clone() : new THREE.Color(0xffffff),
-      map: src.map || null,
-      normalMap: src.normalMap || null,
-      bumpMap: src.bumpMap || null,
+      map: validTextureOrNull(src.map),
+      normalMap: validTextureOrNull(src.normalMap),
+      bumpMap: validTextureOrNull(src.bumpMap),
+      roughnessMap: validTextureOrNull(src.roughnessMap),
+      metalnessMap: validTextureOrNull(src.metalnessMap),
+      aoMap: validTextureOrNull(src.aoMap),
+      alphaMap: validTextureOrNull(src.alphaMap),
       emissive: src.emissive ? src.emissive.clone() : new THREE.Color(0x000000),
-      emissiveMap: src.emissiveMap || null,
+      emissiveMap: validTextureOrNull(src.emissiveMap),
       opacity: typeof src.opacity === "number" ? src.opacity : 1.0,
       transparent: Boolean(src.transparent || (typeof src.opacity === "number" && src.opacity < 0.999)),
       alphaTest: typeof src.alphaTest === "number" ? src.alphaTest : 0,
@@ -351,18 +392,30 @@ export async function convertMeshToGlb(
       }
     };
     manager.setURLModifier((url: string) => {
+      if (!url || url.startsWith("blob:") || url.startsWith("data:")) {
+        return url;
+      }
       const hit = findEntryInZip(url, meshDir, filesByPath);
       if (hit) {
         return makeBlobUrl(hit.path, hit.bytes);
       }
-      return url;
+      // Missing optional texture referenced inside .dae/.mtl (e.g. Fuel model
+      // omitting an image): fail locally with zero HTTP 404s so
+      // upgradeMaterialsToStandard strips the dead texture before GLTFExporter.
+      return "data:,";
     });
 
     let rootYUp: THREE.Object3D;
 
     if (ext === "dae") {
       const loader = new ColladaLoader(manager);
-      const collada = loader.parse(text, meshDir ? `${meshDir}/` : "");
+      const sanitizedText = sanitizeColladaXml(text);
+      const collada = loader.parse(sanitizedText, meshDir ? `${meshDir}/` : "");
+      if (!collada || !collada.scene) {
+        throw new Error(
+          `ColladaLoader failed to parse "${meshPath}" (malformed or unsupported COLLADA XML).`,
+        );
+      }
       rootYUp = collada.scene;
     } else if (ext === "obj") {
       const objLoader = new OBJLoader(manager);
