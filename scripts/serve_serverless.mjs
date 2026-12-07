@@ -7,7 +7,7 @@
  *
  * Usage:
  *   node scripts/serve_serverless.mjs [--port 8080] [--host 127.0.0.1] \
- *     [--site-dir <netlify-site>] \
+ *     [--site-dir <netlify-site>] [--no-resolve-api] \
  *     [--pkg-dir <bevy_renderer/pkg>] [--filament-pkg-dir <filament_renderer/wasm_dist>] \
  *     [--wasm-sim-dir <wasm_build/dist>] [--worlds-dir <wasm_build/worlds>] \
  *     [--asset-root <dir>]...
@@ -53,6 +53,7 @@ function parseArgs(argv) {
     host: "127.0.0.1",
     port: 8080,
     siteDir: process.env.GZ_SITE_DIR || "",
+    noResolveApi: false,
     pkgDir: process.env.GZ_BEVY_PKG_DIR || "",
     filamentPkgDir: process.env.GZ_FILAMENT_PKG_DIR || "",
     wasmSimDir: process.env.GZ_WASM_SIM_DIR || "",
@@ -68,6 +69,8 @@ function parseArgs(argv) {
       opts.host = argv[++i];
     } else if (a === "--site-dir" && argv[i + 1]) {
       opts.siteDir = path.resolve(argv[++i]);
+    } else if (a === "--no-resolve-api") {
+      opts.noResolveApi = true;
     } else if (a === "--pkg-dir" && argv[i + 1]) {
       opts.pkgDir = argv[++i];
     } else if (a === "--filament-pkg-dir" && argv[i + 1]) {
@@ -397,6 +400,11 @@ const server = http.createServer((req, res) => {
 
   if (opts.siteDir) {
     if (pathname === "/assets/resolve") {
+      if (opts.noResolveApi) {
+        res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Not Found (/assets/resolve disabled via --no-resolve-api)");
+        return;
+      }
       const rawUri = parsed.searchParams.get("uri") || "";
       if (!rawUri.trim()) {
         res.writeHead(400);
@@ -445,9 +453,12 @@ const server = http.createServer((req, res) => {
       res.end("Not Found");
       return;
     }
-    const cache = pathname.startsWith("/assets/")
-      ? "public, max-age=31536000, immutable"
-      : "no-cache";
+    const cache =
+      pathname === "/assets/asset-map.json"
+        ? "public, max-age=300"
+        : pathname.startsWith("/assets/")
+          ? "public, max-age=31536000, immutable"
+          : "no-cache";
     serveFile(req, res, staticPath, cache);
     return;
   }
@@ -569,7 +580,9 @@ server.listen(opts.port, opts.host, () => {
   const base = `http://${opts.host}:${opts.port}`;
   console.log(`Serverless Gazebo static COOP/COEP server listening on ${base}`);
   if (opts.siteDir) {
-    console.log(`  mode:           Netlify site mirror (--site-dir)`);
+    console.log(
+      `  mode:           Netlify site mirror (--site-dir${opts.noResolveApi ? ", --no-resolve-api" : ""})`,
+    );
     console.log(`  site root:      ${opts.siteDir}`);
     console.log(
       `  asset map keys: ${Object.keys(opts.siteAssetMap || {}).length}`,

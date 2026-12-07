@@ -6,6 +6,8 @@
  * `transport.connectMessagePort(port)` is active.
  */
 
+import { SceneTreeEntityInfo } from "./SceneTree";
+
 export interface MessagePortLike {
   postMessage(message: any, transfer?: any[]): void;
   onmessage: ((event: any) => any) | null;
@@ -38,6 +40,7 @@ export class MessagePortTransport {
   private world: string = "";
   private availableTopics: TopicInfo[] = [];
   private loadedPlugins: LoadedPluginInfo[] = [];
+  private sceneTreeEntities: SceneTreeEntityInfo[] = [];
   private subscribers = new Map<string, Set<TopicCallback>>();
   private statusListeners = new Set<StatusCallback>();
   private sceneInfoListeners = new Set<(scene: any) => void>();
@@ -67,6 +70,10 @@ export class MessagePortTransport {
 
   public getLoadedPlugins(): LoadedPluginInfo[] {
     return this.loadedPlugins;
+  }
+
+  public getSceneTreeEntities(): SceneTreeEntityInfo[] {
+    return this.sceneTreeEntities;
   }
 
   public onStatus(cb: StatusCallback): () => void {
@@ -113,6 +120,7 @@ export class MessagePortTransport {
     this.world = "";
     this.availableTopics = [];
     this.loadedPlugins = [];
+    this.sceneTreeEntities = [];
     this.pendingRequests.clear();
     this.setStatus("disconnected");
   }
@@ -227,6 +235,9 @@ export class MessagePortTransport {
         } else {
           this.loadedPlugins = [];
         }
+        if (Array.isArray(msg.entities)) {
+          this.sceneTreeEntities = msg.entities as SceneTreeEntityInfo[];
+        }
         if (this.port) {
           for (const topic of this.subscribers.keys()) {
             this.port.postMessage({ type: "sub", topic });
@@ -246,6 +257,11 @@ export class MessagePortTransport {
           this.world = msg.world;
         }
         const payload = msg.scene ?? msg.data ?? null;
+        if (payload && Array.isArray(payload.entities)) {
+          this.sceneTreeEntities = payload.entities as SceneTreeEntityInfo[];
+        } else if (Array.isArray(msg.entities)) {
+          this.sceneTreeEntities = msg.entities as SceneTreeEntityInfo[];
+        }
         for (const cb of this.sceneInfoListeners) {
           cb(payload);
         }

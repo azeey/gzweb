@@ -1,19 +1,29 @@
 import {
   BevyWasmExports,
   BevyWasmScene,
+  buildSceneHierarchy,
+  computeTeleopTwist,
   createSabControl,
   createSabSensorPool,
+  filterSceneTree,
+  installGlobalAssetResolver,
+  isGuiOverlayEntity,
+  loadStaticAssetMap,
   MessagePortLike,
   readSabControlHeader,
   readSabRingRecord,
   readSensorPoolHeader,
+  resolveAssetFromMap,
+  resolveEnvMapUrl,
   SAB_BUFFER_KIND,
   SAB_HEADER_BYTES,
   SAB_MAGIC,
   SAB_MSG_TYPE,
   SAB_RPC_KIND,
   SAB_VERSION,
+  SceneTreeEntityInfo,
   ServerlessGazebo,
+  TeleopKeyState,
   WorkerLike,
   writeSabRingRecord,
 } from "../../src/remote/index";
@@ -687,5 +697,272 @@ describe("ServerlessGazebo orchestrator", () => {
     ).toBe(true);
 
     app.destroy();
+  });
+
+  test("ServerlessGazebo loads static asset-map.json before boot, resolves envMapUrl directly, and stores ready.entities", async () => {
+    const mockWasm = createMockSabWasm();
+    const { port1, port2 } = createFakeChannel();
+    const fakeWorker: WorkerLike = {
+      onmessage: null,
+      onerror: null,
+      postMessage: jest.fn(),
+      terminate: jest.fn(),
+    };
+    const fetchSpy = jest.fn(async (url: any) => {
+      if (String(url).includes("asset-map.json")) {
+        return {
+          ok: true,
+          json: async () => ({
+            "warehouse_probe.hdr": "/assets/warehouse_probe.hdr",
+            "model://warehouse/simple_warehouse.glb":
+              "/assets/warehouse/simple_warehouse.glb",
+          }),
+        };
+      }
+      return {
+        ok: true,
+        text: async () => `<sdf version="1.9"><world name="warehouse_intralogistics"/></sdf>`,
+      };
+    });
+
+    const receivedTrees: SceneTreeEntityInfo[][] = [];
+    const app = new ServerlessGazebo({
+      elementId: "gz-scene",
+      worldName: "warehouse_intralogistics",
+      sdfUrl: "/worlds/warehouse_intralogistics.sdf",
+      envMapUrl: "/assets/resolve?uri=warehouse_probe.hdr",
+      sabControlBytes: 65536,
+      sabSensorPoolBytes: 65536,
+      wasmModuleLoader: async () => mockWasm,
+      workerFactory: () => fakeWorker,
+      channelFactory: () => ({ port1, port2 }),
+      fetchFn: fetchSpy as any,
+      onSceneTree: (t) => receivedTrees.push(t),
+    });
+    await app.boot();
+
+    // globalThis.__gzResolveAssetUrl is installed and envMapUrl was resolved directly
+    expect((globalThis as any).__gzResolveAssetUrl("model://warehouse/simple_warehouse.glb")).toBe(
+      "/assets/warehouse/simple_warehouse.glb",
+    );
+    expect((mockWasm.start_bevy_v2_sab as jest.Mock).mock.calls[0][4]).toBe(
+      "/assets/warehouse_probe.hdr",
+    );
+
+    // ready.entities populates getSceneTreeEntities() & triggers onSceneTree
+    port2.postMessage({
+      type: "ready",
+      world: "warehouse_intralogistics",
+      topics: [],
+      entities: [
+        { id: 1, name: "warehouse_intralogistics", parent_id: 0, kind: "world" },
+        { id: 10, name: "dingo_d", parent_id: 1, kind: "model" },
+        { id: 11, name: "base_link", parent_id: 10, kind: "link" },
+        { id: 12, name: "chassis_visual", parent_id: 11, kind: "visual", visual_id: 101 },
+      ],
+    });
+    expect(app.getSceneTreeEntities()).toHaveLength(4);
+    expect(receivedTrees).toHaveLength(1);
+
+    app.terminateWorkerFast();
+    expect(fakeWorker.terminate).toHaveBeenCalledTimes(1);
+    app.destroy();
+  });
+});
+
+describe("Static AssetResolver (zero-Edge-Function asset-map.json)", () => {
+  const sampleMap = {
+    "model://warehouse/simple_warehouse.glb":
+      "/assets/warehouse/simple_warehouse.glb",
+    "warehouse/simple_warehouse.glb": "/assets/warehouse/simple_warehouse.glb",
+    "simple_warehouse.glb": "/assets/warehouse/simple_warehouse.glb",
+    "warehouse_probe.hdr": "/assets/warehouse_probe.hdr",
+    "ur10/meshes/base.glb": "/assets/ur10/meshes/base.glb",
+    "DamagedHelmet.glb": "/assets/DamagedHelmet/DamagedHelmet.glb",
+  };
+
+  afterEach(() => {
+    installGlobalAssetResolver(null);
+  });
+
+  test("resolves model://, package://, file://, suffix, basename, and /assets/resolve?uri=... directly", () => {
+    expect(
+      resolveAssetFromMap("model://warehouse/simple_warehouse.glb", sampleMap),
+    ).toBe("/assets/warehouse/simple_warehouse.glb");
+    expect(
+      resolveAssetFromMap("package://ur10/meshes/base.glb", sampleMap),
+    ).toBe("/assets/ur10/meshes/base.glb");
+    expect(
+      resolveAssetFromMap(
+        "file:///Users/dev/ws/upgraded_models/ur10/meshes/base.glb",
+        sampleMap,
+      ),
+    ).toBe("/assets/ur10/meshes/base.glb");
+    expect(resolveAssetFromMap("DamagedHelmet.glb", sampleMap)).toBe(
+      "/assets/DamagedHelmet/DamagedHelmet.glb",
+    );
+    expect(
+      resolveAssetFromMap("/assets/resolve?uri=warehouse_probe.hdr", sampleMap),
+    ).toBe("/assets/warehouse_probe.hdr");
+    expect(
+      resolveAssetFromMap(
+        "https://example.netlify.app/assets/resolve?uri=model%3A%2F%2Fwarehouse%2Fsimple_warehouse.glb",
+        sampleMap,
+      ),
+    ).toBe("/assets/warehouse/simple_warehouse.glb");
+    expect(resolveAssetFromMap("/assets/warehouse_probe.hdr", sampleMap)).toBe(
+      "/assets/warehouse_probe.hdr",
+    );
+  });
+
+  test("rejects traversal URIs and gracefully falls back on missing asset-map.json", async () => {
+    expect(resolveAssetFromMap("../../etc/passwd", sampleMap)).toBeNull();
+    expect(resolveAssetFromMap("%2e%2e/secret.glb", sampleMap)).toBeNull();
+    expect(resolveAssetFromMap("model://unknown.glb", sampleMap)).toBeNull();
+
+    const missing = await loadStaticAssetMap("/assets/asset-map.json", (async () => ({
+      ok: false,
+      status: 404,
+    })) as any);
+    expect(missing).toBeNull();
+
+    installGlobalAssetResolver(sampleMap);
+    expect(resolveEnvMapUrl("/assets/resolve?uri=warehouse_probe.hdr")).toBe(
+      "/assets/warehouse_probe.hdr",
+    );
+  });
+});
+
+describe("Simultaneous Multi-Key WASD TeleopKeyState", () => {
+  test("combines W+A, W+D, S+A, S+D simultaneously and preserves held keys on partial release", () => {
+    const ks = new TeleopKeyState({ maxLinear: 0.8, maxReverse: 0.6, maxAngular: 1.2 });
+
+    const r1 = ks.keyDown("w")!;
+    expect(r1).toMatchObject({ linearX: 0.8, angularZ: 0, active: true, changed: true });
+
+    const r2 = ks.keyDown("a")!;
+    expect(r2).toMatchObject({
+      linearX: 0.8,
+      angularZ: 1.2,
+      active: true,
+      changed: true,
+      directions: { forward: true, backward: false, left: true, right: false },
+    });
+
+    // Releasing A while holding W continues straight forward
+    const r3 = ks.keyUp("a")!;
+    expect(r3).toMatchObject({ linearX: 0.8, angularZ: 0, active: true });
+
+    // Switching to W+D curves right
+    const r4 = ks.keyDown("D")!;
+    expect(r4).toMatchObject({ linearX: 0.8, angularZ: -1.2, active: true });
+
+    // Releasing W leaves pure right turn
+    const r5 = ks.keyUp("w")!;
+    expect(r5).toMatchObject({ linearX: 0, angularZ: -1.2, active: true });
+
+    // S+D reverses while turning right
+    const r6 = ks.keyDown("ArrowDown")!;
+    expect(r6).toMatchObject({ linearX: -0.6, angularZ: -1.2, active: true });
+
+    // Opposing W+S cancels linear velocity
+    const r7 = ks.keyDown("ArrowUp")!;
+    expect(r7.linearX).toBe(0);
+    expect(r7.angularZ).toBe(-1.2);
+
+    // Clear (blur / Space) resets everything to (0, 0)
+    const cleared = ks.clear();
+    expect(cleared).toMatchObject({ linearX: 0, angularZ: 0, active: false, hadHeld: true });
+    expect(computeTeleopTwist(new Set(["s", "a"]))).toMatchObject({
+      linearX: -0.6,
+      angularZ: 1.2,
+    });
+  });
+});
+
+describe("Hierarchical Entity Tree builder (SceneTree)", () => {
+  test("builds World -> Model -> Link -> Visual/Sensor hierarchy, filters nav_goal overlays, and auto-expands search hits", () => {
+    const structured: SceneTreeEntityInfo[] = [
+      { id: 1, name: "warehouse_intralogistics", parent_id: 0, kind: "world" },
+      { id: 2, name: "sun", parent_id: 1, kind: "light", light_type: "directional" },
+      { id: 10, name: "dingo_d", parent_id: 1, kind: "model" },
+      { id: 11, name: "base_link", parent_id: 10, kind: "link", model_id: 10 },
+      { id: 12, name: "chassis_visual", parent_id: 11, kind: "visual", visual_id: 201 },
+      { id: 13, name: "hokuyo_lidar", parent_id: 11, kind: "sensor", sensor_type: "gpu_lidar" },
+      // GUI overlays that must be strictly excluded
+      { id: 900, name: "nav_goal_beacon", parent_id: 1, kind: "model" },
+      { id: 901, name: "nav_goal_orb", parent_id: 900, kind: "visual", visibility_flags: 1 },
+    ];
+
+    const roots = buildSceneHierarchy(structured, [
+      {
+        entityId: 10,
+        visualId: 201,
+        nodeId: 201,
+        parentId: 0,
+        name: "dingo_d::base_link::chassis_visual",
+        isVisual: true,
+        worldPose: [1.5, -2.0, 0.1, 0, 0, 0, 1],
+      },
+    ]);
+
+    expect(roots).toHaveLength(1);
+    const world = roots[0];
+    expect(world.kind).toBe("world");
+    expect(world.children.map((c) => c.name)).toEqual(["dingo_d", "sun"]);
+    expect(JSON.stringify(roots)).not.toContain("nav_goal");
+
+    const dingo = world.children[0];
+    expect(dingo.selectableId).toBe(10);
+    expect(dingo.worldPose).toEqual([1.5, -2.0, 0.1]);
+    expect(dingo.children[0].name).toBe("base_link");
+    expect(dingo.children[0].selectableId).toBe(201);
+    expect(dingo.children[0].children.map((c) => c.name)).toEqual([
+      "hokuyo_lidar",
+      "chassis_visual",
+    ]);
+
+    const filtered = filterSceneTree(roots, "hokuyo");
+    expect(filtered.matchedKeys.has("sensor:13")).toBe(true);
+    expect(filtered.autoExpandedKeys.has("world:1")).toBe(true);
+    expect(filtered.autoExpandedKeys.has("model:10")).toBe(true);
+    expect(filtered.autoExpandedKeys.has("link:11")).toBe(true);
+  });
+
+  test("falls back to ::-scoped parsing and filters GUI overlays when structured entities are absent", () => {
+    expect(isGuiOverlayEntity({ name: "nav_goal_outer_disc" })).toBe(true);
+    expect(isGuiOverlayEntity({ name: "box", visibility_flags: 1 })).toBe(true);
+    expect(isGuiOverlayEntity({ name: "dingo_d" })).toBe(false);
+
+    const roots = buildSceneHierarchy(
+      [],
+      [
+        {
+          entityId: 5,
+          visualId: 50,
+          nodeId: 50,
+          parentId: 0,
+          name: "dingo_d::base_link::chassis",
+          isVisual: true,
+          worldPose: [0, 0, 0, 0, 0, 0, 1],
+        },
+        {
+          entityId: 99,
+          visualId: 99,
+          nodeId: 99,
+          parentId: 0,
+          name: "nav_goal_beacon::nav_goal_orb",
+          isVisual: true,
+          worldPose: [0, 0, 0, 0, 0, 0, 1],
+        },
+      ],
+      "warehouse",
+    );
+
+    expect(roots).toHaveLength(1);
+    expect(roots[0].children).toHaveLength(1);
+    expect(roots[0].children[0].name).toBe("dingo_d");
+    expect(roots[0].children[0].children[0].name).toBe("base_link");
+    expect(roots[0].children[0].children[0].children[0].name).toBe("chassis");
   });
 });

@@ -164,6 +164,7 @@ export interface LiveStats {
   width: number;
   height: number;
   deltasReceived: number;
+  pendingAssets?: number;
 }
 
 export interface RayPickResult {

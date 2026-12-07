@@ -465,7 +465,10 @@ export class BevyWasmScene {
 
   public setEnvMap(url: string): void {
     if (this.wasm && typeof this.wasm.set_env_map === "function") {
-      this.wasm.set_env_map(url);
+      const resolver = (globalThis as Record<string, any>).__gzResolveAssetUrl;
+      const resolved =
+        url && typeof resolver === "function" ? resolver(url) || url : url;
+      this.wasm.set_env_map(resolved);
     }
   }
 
@@ -532,6 +535,7 @@ export class BevyWasmScene {
         width: Number(raw.width ?? this.canvas?.clientWidth ?? 0),
         height: Number(raw.height ?? this.canvas?.clientHeight ?? 0),
         deltasReceived: Number(raw.deltas_received ?? raw.deltasReceived ?? 0),
+        pendingAssets: Number(raw.pending_assets ?? raw.pendingAssets ?? 0),
       };
     } catch {
       return null;

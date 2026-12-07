@@ -1,9 +1,143 @@
 import {
+  buildSceneHierarchy,
+  filterSceneTree,
   parseCameraPoseParam,
   RENDERER_FEATURE,
   SERVERLESS_WORLD_PRESETS,
   ServerlessGazebo,
+  TeleopKeyState,
 } from "../dist/gzweb-remote.module.js";
+
+// ---------------------------------------------------------------------------
+// 1. Real-Time Streaming Fetch Byte Tracker (installed BEFORE Wasm/assets load)
+// ---------------------------------------------------------------------------
+
+const TRACKED_ASSET_RE =
+  /\.(?:wasm|glb|gltf|stl|hdr|exr|png|jpg|jpeg|sdf)(?:$|\?)/i;
+
+const progressState = {
+  phase: "boot", // "boot" | "world" | "ready"
+  worldKey: "shapes",
+  startedAt: Date.now(),
+  visible: true,
+  maxPct: 4,
+  activeCount: 0,
+  items: new Map(), // reqId -> { url, isWasm, loaded, total, done }
+  nextReqId: 1,
+  lastObservedMeshes: 0,
+  lastMeshChangeMs: Date.now(),
+  fadeTimer: null,
+};
+
+function fmtMB(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function installFetchProgressTracker() {
+  if (typeof window === "undefined" || typeof window.fetch !== "function") {
+    return;
+  }
+  if (window.__gzFetchTrackerInstalled) return;
+  window.__gzFetchTrackerInstalled = true;
+
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async function trackedFetch(input, init) {
+    const urlStr =
+      typeof input === "string"
+        ? input
+        : input && typeof input.url === "string"
+          ? input.url
+          : "";
+    const isTracked = TRACKED_ASSET_RE.test(urlStr);
+    if (!isTracked) {
+      return nativeFetch(input, init);
+    }
+
+    const reqId = progressState.nextReqId++;
+    const isWasm = /\.wasm(?:$|\?)/i.test(urlStr);
+    const entry = {
+      url: urlStr,
+      isWasm,
+      loaded: 0,
+      total: 0,
+      done: false,
+    };
+    progressState.items.set(reqId, entry);
+    progressState.activeCount++;
+    renderLoadingOverlay();
+
+    let resp;
+    try {
+      resp = await nativeFetch(input, init);
+    } catch (err) {
+      entry.done = true;
+      progressState.activeCount = Math.max(0, progressState.activeCount - 1);
+      renderLoadingOverlay();
+      throw err;
+    }
+
+    if (!resp.ok || !resp.body || typeof resp.body.getReader !== "function") {
+      entry.done = true;
+      progressState.activeCount = Math.max(0, progressState.activeCount - 1);
+      renderLoadingOverlay();
+      return resp;
+    }
+
+    const contentLen = Number(resp.headers.get("content-length") || 0);
+    if (Number.isFinite(contentLen) && contentLen > 0) {
+      entry.total = contentLen;
+    }
+    renderLoadingOverlay();
+
+    const reader = resp.body.getReader();
+    const wrappedStream = new ReadableStream({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            entry.done = true;
+            if (entry.loaded > entry.total) entry.total = entry.loaded;
+            progressState.activeCount = Math.max(0, progressState.activeCount - 1);
+            renderLoadingOverlay();
+            controller.close();
+            return;
+          }
+          if (value) {
+            entry.loaded += value.byteLength;
+            if (entry.total > 0 && entry.loaded > entry.total) {
+              entry.total = entry.loaded;
+            }
+            renderLoadingOverlay();
+            controller.enqueue(value);
+          }
+        } catch (err) {
+          entry.done = true;
+          progressState.activeCount = Math.max(0, progressState.activeCount - 1);
+          renderLoadingOverlay();
+          controller.error(err);
+        }
+      },
+      cancel(reason) {
+        entry.done = true;
+        progressState.activeCount = Math.max(0, progressState.activeCount - 1);
+        renderLoadingOverlay();
+        return reader.cancel(reason);
+      },
+    });
+
+    return new Response(wrappedStream, {
+      status: resp.status,
+      statusText: resp.statusText,
+      headers: new Headers(resp.headers),
+    });
+  };
+}
+
+installFetchProgressTracker();
+
+// ---------------------------------------------------------------------------
+// 2. Query Config & DOM References
+// ---------------------------------------------------------------------------
 
 function parseFiniteFloat(raw) {
   if (raw === null || raw === undefined || raw.trim() === "") return null;
@@ -59,17 +193,22 @@ function parseQueryConfig() {
 }
 
 const el = {
+  loadingOverlay: document.getElementById("loading-overlay"),
+  loadingStage: document.getElementById("loading-stage"),
+  loadingPct: document.getElementById("loading-pct"),
+  loadingBarFill: document.getElementById("loading-bar-fill"),
+  loadingBytes: document.getElementById("loading-bytes"),
   statusOverlay: document.getElementById("status-overlay"),
   statusCard: document.querySelector(".status-card"),
   statusSpinner: document.getElementById("status-spinner"),
   statusTitle: document.getElementById("status-title"),
   statusDetail: document.getElementById("status-detail"),
+  statusActions: document.getElementById("status-actions"),
+  btnFallbackFilament: document.getElementById("btn-fallback-filament"),
   brandDot: document.getElementById("brand-dot"),
   brandTag: document.getElementById("brand-tag"),
   lidarTitle: document.getElementById("lidar-title"),
   hintEngine: document.getElementById("hint-engine"),
-  assetLoadingPill: document.getElementById("asset-loading-pill"),
-  assetLoadingText: document.getElementById("asset-loading-text"),
   driveHintPill: document.getElementById("drive-hint-pill"),
   driveHintText: document.getElementById("drive-hint-text"),
   btnDemoGoal: document.getElementById("btn-demo-goal"),
@@ -95,6 +234,8 @@ const el = {
   btnToggleTree: document.getElementById("btn-toggle-tree"),
   btnToggleSensors: document.getElementById("btn-toggle-sensors"),
   btnToggleHud: document.getElementById("btn-toggle-hud"),
+  btnExpandAll: document.getElementById("btn-expand-all"),
+  btnCollapseAll: document.getElementById("btn-collapse-all"),
   entityCount: document.getElementById("entity-count"),
   entitySearch: document.getElementById("entity-search"),
   entityList: document.getElementById("entity-list"),
@@ -158,7 +299,7 @@ document.title = isFilament
 if (el.brandDot) el.brandDot.classList.toggle("filament-mode", isFilament);
 if (el.brandTag) {
   el.brandTag.classList.toggle("filament-mode", isFilament);
-  el.brandTag.textContent = "Serverless MuJoCo";
+  el.brandTag.textContent = "Wasm";
 }
 if (el.lidarTitle) {
   el.lidarTitle.textContent = isFilament
@@ -167,63 +308,199 @@ if (el.lidarTitle) {
 }
 if (el.hintEngine) {
   el.hintEngine.innerHTML = isFilament
-    ? "<strong>Zero Server</strong> 100% In-Browser MuJoCo + Filament WebGL2"
-    : "<strong>Zero Server</strong> 100% In-Browser MuJoCo + Bevy WebGPU";
-}
-if (el.statusTitle && isFilament) {
-  el.statusTitle.textContent =
-    "Booting Serverless Gazebo (MuJoCo + Filament WebGL2)…";
+    ? "<strong>Zero Server</strong> MuJoCo + Filament WebGL2"
+    : "<strong>Zero Server</strong> MuJoCo + Bevy WebGPU";
 }
 
-let cachedEntities = [];
-let lastEntityDigest = "";
-let selectedEntityId = null;
-let isSliderDragging = false;
+// ---------------------------------------------------------------------------
+// 3. Loading Progress UI State
+// ---------------------------------------------------------------------------
+
 let activeWorldKey = cfg.presetKey;
-let streamingSinceMs = 0;
-let lastObservedMeshes = 0;
-let lastMeshChangeMs = 0;
+let isSwitchingRenderer = false;
+let cachedEntities = [];
+let cachedSceneTree = [];
+let lastTreeDigest = "";
+let selectedEntityId = null;
+let selectedTreeKey = null;
+let isSliderDragging = false;
+const expandedTreeKeys = new Set();
+const initializedExpandWorld = new Set();
 const sensorCounts = { rgb: 0, depth: 0, lidar: 0 };
 
-function beginAssetStreamingBanner(worldKey) {
+function resetLoadingOverlay(worldKey, phase = "world") {
   activeWorldKey = worldKey;
-  lastObservedMeshes = 0;
-  streamingSinceMs = Date.now();
-  lastMeshChangeMs = streamingSinceMs;
-  if (el.assetLoadingPill && el.assetLoadingText) {
-    const isHeavy = worldKey === "warehouse" || worldKey === "damaged_helmet";
-    if (isHeavy) {
-      const label =
-        worldKey === "warehouse"
-          ? "Streaming Warehouse PBR meshes & HDRI…"
-          : "Streaming DamagedHelmet PBR glTF & HDRI…";
-      el.assetLoadingText.textContent = label;
-      el.assetLoadingPill.classList.remove("hidden");
-    } else {
-      el.assetLoadingPill.classList.add("hidden");
-    }
+  if (progressState.fadeTimer) {
+    clearTimeout(progressState.fadeTimer);
+    progressState.fadeTimer = null;
   }
+  progressState.phase = phase;
+  progressState.worldKey = worldKey;
+  progressState.startedAt = Date.now();
+  progressState.visible = true;
+  progressState.maxPct = 5;
+  progressState.lastObservedMeshes = 0;
+  progressState.lastMeshChangeMs = Date.now();
+  if (phase === "world") {
+    progressState.items.clear();
+    progressState.activeCount = 0;
+  }
+  if (el.loadingOverlay) {
+    el.loadingOverlay.classList.remove("hidden", "fade-out");
+  }
+  renderLoadingOverlay();
 }
 
-function updateAssetStreamingBanner(stats) {
-  if (!el.assetLoadingPill || el.assetLoadingPill.classList.contains("hidden")) {
-    return;
+function computeLoadingSnapshot(stats) {
+  const items = Array.from(progressState.items.values());
+  const wasmItems = items.filter((i) => i.isWasm);
+  const assetItems = items.filter((i) => !i.isWasm);
+  const activeWasm = wasmItems.filter((i) => !i.done).length;
+  const doneAssets = assetItems.filter((i) => i.done).length;
+
+  let loadedBytes = 0;
+  let totalBytes = 0;
+  for (const it of items) {
+    loadedBytes += it.loaded;
+    totalBytes += it.total > 0 ? it.total : it.loaded;
   }
+
+  const worldLabel =
+    activeWorldKey === "warehouse"
+      ? "Warehouse"
+      : activeWorldKey === "damaged_helmet"
+        ? "Damaged Helmet"
+        : activeWorldKey === "mobile_robot"
+          ? "Mobile Robot"
+          : "Shapes";
+
+  const engineLabel = isFilament ? "Filament WebGL2" : "Bevy WebGPU";
+  const meshes = stats ? stats.meshCount || 0 : 0;
+  const visuals = stats ? stats.visualCount || 0 : 0;
+
+  let stage = `Loading ${engineLabel} & MuJoCo Wasm…`;
+  let detail =
+    totalBytes > 0
+      ? `${fmtMB(loadedBytes)} / ${fmtMB(totalBytes)}`
+      : "Allocating SharedArrayBuffer & fetching Wasm…";
+  let pct = progressState.maxPct;
+
+  if (progressState.phase === "ready") {
+    stage = `${worldLabel} ready`;
+    detail =
+      totalBytes > 0
+        ? `Loaded ${items.length} file(s) · ${fmtMB(loadedBytes)}`
+        : `${visuals} visuals · ${meshes} meshes`;
+    pct = 100;
+  } else if (activeWasm > 0 || (progressState.phase === "boot" && assetItems.length === 0 && wasmItems.length > 0)) {
+    const wLoaded = wasmItems.reduce((a, b) => a + b.loaded, 0);
+    const wTotal = wasmItems.reduce((a, b) => a + Math.max(b.total, b.loaded), 0);
+    const ratio = wTotal > 0 ? wLoaded / wTotal : 0.2;
+    stage = `Loading ${engineLabel} & MuJoCo Wasm…`;
+    detail =
+      wTotal > 0
+        ? `${fmtMB(wLoaded)} / ${fmtMB(wTotal)} (${wasmItems.filter((i) => i.done).length}/${wasmItems.length} modules)`
+        : "Downloading Wasm modules…";
+    pct = Math.max(progressState.maxPct, Math.min(48, Math.round(8 + ratio * 38)));
+  } else if (assetItems.length > 0 && progressState.activeCount > 0) {
+    const aLoaded = assetItems.reduce((a, b) => a + b.loaded, 0);
+    const aTotal = assetItems.reduce((a, b) => a + Math.max(b.total, b.loaded), 0);
+    const ratio = aTotal > 0 ? aLoaded / aTotal : doneAssets / Math.max(1, assetItems.length);
+    stage = `Downloading ${worldLabel} assets (${doneAssets}/${assetItems.length})…`;
+    detail =
+      aTotal > 0
+        ? `${fmtMB(aLoaded)} / ${fmtMB(aTotal)} · ${doneAssets}/${assetItems.length} files`
+        : `${doneAssets}/${assetItems.length} files`;
+    pct = Math.max(progressState.maxPct, Math.min(92, Math.round(35 + ratio * 55)));
+  } else {
+    stage =
+      visuals > 0 || meshes > 0
+        ? `Uploading ${worldLabel} scene (${visuals} visuals, ${meshes} meshes)…`
+        : `Initializing ${worldLabel} simulation…`;
+    detail =
+      totalBytes > 0
+        ? `Downloaded ${fmtMB(loadedBytes)} (${items.length} files) · compiling shaders…`
+        : "Starting MuJoCo worker & shaders…";
+    pct = Math.max(progressState.maxPct, visuals > 0 ? 94 : 65);
+  }
+
+  progressState.maxPct = Math.max(progressState.maxPct, pct);
+  return {
+    visible: progressState.visible,
+    phase: progressState.phase,
+    pct: progressState.maxPct,
+    stage,
+    detail,
+    loadedBytes,
+    totalBytes,
+    activeCount: progressState.activeCount,
+    fileCount: items.length,
+  };
+}
+
+function renderLoadingOverlay(stats = null) {
+  if (!el.loadingOverlay || !progressState.visible) return;
+  const snap = computeLoadingSnapshot(stats);
+  if (el.loadingStage) el.loadingStage.textContent = snap.stage;
+  if (el.loadingPct) el.loadingPct.textContent = `${snap.pct}%`;
+  if (el.loadingBarFill) el.loadingBarFill.style.width = `${snap.pct}%`;
+  if (el.loadingBytes) el.loadingBytes.textContent = snap.detail;
+}
+
+function dismissLoadingOverlay(stats = null) {
+  if (!progressState.visible) return;
+  progressState.phase = "ready";
+  progressState.maxPct = 100;
+  renderLoadingOverlay(stats);
+  if (progressState.fadeTimer) clearTimeout(progressState.fadeTimer);
+  progressState.fadeTimer = setTimeout(() => {
+    progressState.visible = false;
+    if (el.loadingOverlay) {
+      el.loadingOverlay.classList.add("fade-out");
+      setTimeout(() => {
+        if (!progressState.visible && el.loadingOverlay) {
+          el.loadingOverlay.classList.add("hidden");
+        }
+      }, 360);
+    }
+  }, 180);
+}
+
+function checkLoadingCompletion(stats) {
+  if (!progressState.visible) return;
+  renderLoadingOverlay(stats);
+
   const now = Date.now();
   const meshes = stats ? stats.meshCount || 0 : 0;
   const visuals = stats ? stats.visualCount || 0 : 0;
-  if (meshes !== lastObservedMeshes) {
-    lastObservedMeshes = meshes;
-    lastMeshChangeMs = now;
+  if (meshes !== progressState.lastObservedMeshes) {
+    progressState.lastObservedMeshes = meshes;
+    progressState.lastMeshChangeMs = now;
   }
-  if (meshes > 0 && el.assetLoadingText) {
-    el.assetLoadingText.textContent = `Loading ${activeWorldKey} assets… (${visuals} visuals, ${meshes} meshes)`;
-  }
-  const stableMs = now - lastMeshChangeMs;
-  const elapsedMs = now - streamingSinceMs;
-  const minMeshes = activeWorldKey === "warehouse" ? 20 : 1;
-  if ((meshes >= minMeshes && stableMs >= 1500) || elapsedMs >= 20000) {
-    el.assetLoadingPill.classList.add("hidden");
+
+  const elapsedMs = now - progressState.startedAt;
+  const stableMs = now - progressState.lastMeshChangeMs;
+  const isReady = app.getStatus() === "ready";
+  const isWarehouse = activeWorldKey === "warehouse";
+  const isHelmet = activeWorldKey === "damaged_helmet";
+  const minMeshes = isWarehouse ? 20 : 1;
+  const settleMs = isWarehouse ? 700 : isHelmet ? 450 : 250;
+  const minElapsedMs = isWarehouse ? 1000 : isHelmet ? 500 : 350;
+  const pendingAssets = stats
+    ? Number(stats.pendingAssets ?? stats.pending_assets ?? 0)
+    : 0;
+
+  if (
+    isReady &&
+    progressState.activeCount === 0 &&
+    pendingAssets === 0 &&
+    elapsedMs >= minElapsedMs &&
+    ((meshes >= minMeshes && stableMs >= settleMs) ||
+      (!isWarehouse && !isHelmet && visuals > 0))
+  ) {
+    dismissLoadingOverlay(stats);
+  } else if (elapsedMs >= 20000) {
+    dismissLoadingOverlay(stats);
   }
 }
 
@@ -234,12 +511,17 @@ function setConnPill(state, label) {
   el.connText.textContent = label;
 }
 
-function showOverlay(title, detail, isError = false) {
+function showOverlay(title, detail, isError = false, showFilamentFallback = false) {
+  if (el.loadingOverlay) el.loadingOverlay.classList.add("hidden");
+  progressState.visible = false;
   el.statusOverlay.classList.remove("hidden");
   el.statusTitle.textContent = title;
   el.statusDetail.textContent = detail;
   el.statusCard.classList.toggle("error", isError);
   el.statusSpinner.classList.toggle("hidden", isError);
+  if (el.statusActions) {
+    el.statusActions.classList.toggle("hidden", !showFilamentFallback);
+  }
 }
 
 function hideOverlay() {
@@ -339,7 +621,7 @@ function triggerDemoGoal() {
 updateWorldUi(cfg.presetKey);
 
 // ---------------------------------------------------------------------------
-// Sensor Canvas Renderers (RGB, Depth Turbo Colormap, 3D Lidar BEV Radar)
+// 4. Sensor Canvas Renderers (RGB, Depth Turbo Colormap, 3D Lidar BEV Radar)
 // ---------------------------------------------------------------------------
 
 function turboColor(t) {
@@ -409,7 +691,7 @@ function drawDepthFrame(frame) {
     const j = i * 4;
     if (Number.isFinite(d) && d >= minD && d <= maxD) {
       valid++;
-      const t = 1.0 - (d - minD) * invSpan; // near=warm, far=cool
+      const t = 1.0 - (d - minD) * invSpan;
       const [r, g, b] = turboColor(t);
       dst[j] = r;
       dst[j + 1] = g;
@@ -442,7 +724,6 @@ function drawLidarFrame(frame) {
   ctx.fillStyle = "#060a10";
   ctx.fillRect(0, 0, w, h);
 
-  // Concentric radar rings
   ctx.strokeStyle = "rgba(148, 163, 184, 0.18)";
   ctx.lineWidth = 1;
   for (let r = 2; r <= maxPlotRange; r += 2) {
@@ -451,14 +732,12 @@ function drawLidarFrame(frame) {
     ctx.stroke();
   }
 
-  // Forward axis (+X up on BEV radar)
   ctx.strokeStyle = "rgba(56, 189, 248, 0.35)";
   ctx.beginPath();
   ctx.moveTo(cx, cy);
   ctx.lineTo(cx, cy - maxPlotRange * scale);
   ctx.stroke();
 
-  // Plot XYZ points or polar ranges
   if (frame.points && frame.points.length >= 3) {
     const pts = frame.points;
     for (let i = 0; i + 2 < pts.length; i += 3) {
@@ -468,7 +747,6 @@ function drawLidarFrame(frame) {
       if (!Number.isFinite(x) || !Number.isFinite(y) || (x === 0 && y === 0 && z === 0)) {
         continue;
       }
-      // Gazebo sensor frame: +X forward (up), +Y left (left)
       const px = cx - y * scale;
       const py = cy - x * scale;
       if (px < 0 || px >= w || py < 0 || py >= h) continue;
@@ -494,7 +772,6 @@ function drawLidarFrame(frame) {
     }
   }
 
-  // Robot center dot
   ctx.fillStyle = "#38bdf8";
   ctx.beginPath();
   ctx.arc(cx, cy, 3, 0, Math.PI * 2);
@@ -504,11 +781,25 @@ function drawLidarFrame(frame) {
 }
 
 // ---------------------------------------------------------------------------
-// Selection & Entity Tree
+// 5. Collapsible Hierarchical Entity Tree & Selection
 // ---------------------------------------------------------------------------
 
-function renderSelection(pick) {
+const KIND_BADGE = {
+  world: { glyph: "W", title: "World" },
+  model: { glyph: "M", title: "Model" },
+  link: { glyph: "L", title: "Link" },
+  visual: { glyph: "V", title: "Visual" },
+  sensor: { glyph: "S", title: "Sensor" },
+  light: { glyph: "☀", title: "Light" },
+};
+
+function renderSelection(pick, nodeKey = null) {
   selectedEntityId = pick && pick.hit ? pick.entityId || pick.visualId : null;
+  if (nodeKey !== null) {
+    selectedTreeKey = nodeKey;
+  } else if (!pick || !pick.hit) {
+    selectedTreeKey = null;
+  }
   el.btnFocusSel.disabled = selectedEntityId === null;
   el.btnUnselect.disabled = selectedEntityId === null;
 
@@ -527,81 +818,206 @@ function renderSelection(pick) {
       <span class="kv-val mono">${pick.distance > 0 ? pick.distance.toFixed(2) + " m" : "—"}</span>
     `;
   }
-  const rows = el.entityList.querySelectorAll(".entity-row");
+  const rows = el.entityList.querySelectorAll(".tree-row");
   rows.forEach((row) => {
     const id = Number(row.dataset.entityId);
-    row.classList.toggle("selected", selectedEntityId !== null && id === selectedEntityId);
+    const key = row.dataset.nodeKey;
+    const isSel =
+      (selectedTreeKey && key === selectedTreeKey) ||
+      (!selectedTreeKey && selectedEntityId !== null && id === selectedEntityId);
+    row.classList.toggle("selected", Boolean(isSel));
   });
 }
 
-function renderEntityTree(entities, force = false) {
-  const filter = (el.entitySearch.value || "").trim().toLowerCase();
-  const byId = new Map();
-  for (const item of entities) {
-    if (!item.name && !item.entityId) continue;
-    if (
-      filter &&
-      !item.name.toLowerCase().includes(filter) &&
-      !String(item.entityId).includes(filter)
-    ) {
-      continue;
-    }
-    const key = item.entityId || item.visualId || item.nodeId;
-    const prev = byId.get(key);
-    if (!prev || (!prev.isVisual && item.isVisual)) {
-      byId.set(key, item);
+function seedDefaultExpansion(roots, worldKey) {
+  if (initializedExpandWorld.has(worldKey) || roots.length === 0) return;
+  initializedExpandWorld.add(worldKey);
+  for (const root of roots) {
+    expandedTreeKeys.add(root.key);
+    // Auto-expand the primary robot model (if present) so Model -> Link -> Visual/Sensor
+    // hierarchy is visible immediately, while other models stay compact and expandable.
+    for (const child of root.children) {
+      if (
+        child.kind === "model" &&
+        (/dingo|robot|vehicle/i.test(child.name) || root.children.length <= 4)
+      ) {
+        expandedTreeKeys.add(child.key);
+        for (const grand of child.children) {
+          if (grand.kind === "link" && /base|chassis/i.test(grand.name)) {
+            expandedTreeKeys.add(grand.key);
+          }
+        }
+      }
     }
   }
-  const deduped = Array.from(byId.values()).sort((a, b) =>
-    a.name.localeCompare(b.name),
-  );
-  el.entityCount.textContent = String(deduped.length);
-  const digest = deduped.map((e) => `${e.entityId}:${e.name}`).join("|");
-  if (!force && digest === lastEntityDigest) return;
-  lastEntityDigest = digest;
+}
 
-  if (deduped.length === 0) {
-    el.entityList.innerHTML =
-      '<div class="empty-hint">Waiting for MuJoCo scene deltas…</div>';
+function collectAllParentKeys(nodes, out = []) {
+  for (const n of nodes) {
+    if (n.children.length > 0) {
+      out.push(n.key);
+      collectAllParentKeys(n.children, out);
+    }
+  }
+  return out;
+}
+
+function buildTreeDigest(nodes, query, expandedSet) {
+  const parts = [`q=${query}`, `exp=${Array.from(expandedSet).sort().join(",")}`];
+  const walk = (arr) => {
+    for (const n of arr) {
+      parts.push(`${n.key}:${n.name}:${n.selectableId}`);
+      if (n.children.length > 0) walk(n.children);
+    }
+  };
+  walk(nodes);
+  return parts.join("|");
+}
+
+let lastBuiltRoots = [];
+
+function renderEntityTree(force = false) {
+  const roots = buildSceneHierarchy(
+    cachedSceneTree,
+    cachedEntities,
+    app.getWorldName(),
+  );
+  lastBuiltRoots = roots;
+  seedDefaultExpansion(roots, `${activeWorldKey}:${app.getWorldName()}`);
+
+  const query = (el.entitySearch.value || "").trim();
+  const filtered = filterSceneTree(roots, query);
+  el.entityCount.textContent = String(filtered.selectableCount);
+
+  const effectiveExpanded = query
+    ? new Set([...expandedTreeKeys, ...filtered.autoExpandedKeys])
+    : expandedTreeKeys;
+
+  const digest = buildTreeDigest(filtered.roots, query, effectiveExpanded);
+  if (!force && digest === lastTreeDigest) return;
+  lastTreeDigest = digest;
+
+  if (filtered.roots.length === 0) {
+    el.entityList.innerHTML = query
+      ? '<div class="empty-hint">No matching entities</div>'
+      : '<div class="empty-hint">Waiting for MuJoCo scene tree…</div>';
     return;
   }
 
   const frag = document.createDocumentFragment();
-  for (const item of deduped) {
-    const id = item.entityId || item.visualId;
+  const renderNode = (node, depth) => {
+    const hasChildren = node.children.length > 0;
+    const isExpanded = hasChildren && effectiveExpanded.has(node.key);
+    const badge = KIND_BADGE[node.kind] || KIND_BADGE.visual;
+
     const row = document.createElement("div");
-    row.className = "entity-row";
-    if (selectedEntityId !== null && id === selectedEntityId) {
-      row.classList.add("selected");
+    row.className = "tree-row";
+    row.setAttribute("role", "treeitem");
+    if (hasChildren) {
+      row.setAttribute("aria-expanded", String(isExpanded));
     }
-    row.dataset.entityId = String(id);
-    row.innerHTML = `
-      <span class="entity-name">${escapeHtml(item.name || `entity_${id}`)}</span>
-      <span class="entity-id mono">#${id}</span>
-    `;
-    row.addEventListener("click", () => {
-      app.getScene()?.setSelectedEntity(id);
-      renderSelection({
-        hit: true,
-        entityId: item.entityId,
-        visualId: item.visualId,
-        name: item.name,
-        hitPos: [item.worldPose[0], item.worldPose[1], item.worldPose[2]],
-        hitNormal: [0, 0, 1],
-        distance: 0,
+    row.style.paddingLeft = `${6 + depth * 13}px`;
+    row.dataset.nodeKey = node.key;
+    row.dataset.nodeKind = node.kind;
+    row.dataset.entityId = String(node.selectableId || node.id);
+
+    const isSelected =
+      (selectedTreeKey && selectedTreeKey === node.key) ||
+      (!selectedTreeKey &&
+        selectedEntityId !== null &&
+        node.selectableId === selectedEntityId);
+    if (isSelected) row.classList.add("selected");
+    if (filtered.matchedKeys.has(node.key)) row.classList.add("search-hit");
+
+    const chevron = document.createElement("button");
+    chevron.type = "button";
+    chevron.className = `tree-chevron${hasChildren ? "" : " leaf"}`;
+    chevron.textContent = isExpanded ? "▾" : "▸";
+    chevron.title = isExpanded ? "Collapse" : "Expand";
+    if (hasChildren) {
+      chevron.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (expandedTreeKeys.has(node.key)) {
+          expandedTreeKeys.delete(node.key);
+        } else {
+          expandedTreeKeys.add(node.key);
+        }
+        renderEntityTree(true);
       });
+    }
+
+    const kindEl = document.createElement("span");
+    kindEl.className = `tree-kind-badge kind-${node.kind}`;
+    kindEl.textContent = badge.glyph;
+    kindEl.title = node.sensorType
+      ? `${badge.title} (${node.sensorType})`
+      : node.lightType
+        ? `${badge.title} (${node.lightType})`
+        : badge.title;
+
+    const labelEl = document.createElement("span");
+    labelEl.className = "tree-label";
+    labelEl.textContent = node.name;
+    labelEl.title = node.scopedName;
+
+    const metaEl = document.createElement("span");
+    metaEl.className = "tree-meta mono";
+    metaEl.textContent = hasChildren
+      ? `(${node.children.length})`
+      : `#${node.selectableId || node.id}`;
+
+    row.appendChild(chevron);
+    row.appendChild(kindEl);
+    row.appendChild(labelEl);
+    row.appendChild(metaEl);
+
+    row.addEventListener("click", () => {
+      const selId = node.selectableId || node.id;
+      if (node.kind !== "world" && selId > 0) {
+        app.getScene()?.setSelectedEntity(selId);
+        renderSelection(
+          {
+            hit: true,
+            entityId: selId,
+            visualId: node.visualId || selId,
+            name: node.scopedName,
+            hitPos: [...node.worldPose],
+            hitNormal: [0, 0, 1],
+            distance: 0,
+          },
+          node.key,
+        );
+      } else if (hasChildren) {
+        if (expandedTreeKeys.has(node.key)) expandedTreeKeys.delete(node.key);
+        else expandedTreeKeys.add(node.key);
+        renderEntityTree(true);
+      }
     });
+
     row.addEventListener("dblclick", () => {
-      app.getScene()?.focusEntity(id);
+      const selId = node.selectableId || node.id;
+      if (node.kind !== "world" && selId > 0) {
+        app.getScene()?.focusEntity(selId);
+      }
     });
+
     frag.appendChild(row);
+    if (isExpanded) {
+      for (const child of node.children) {
+        renderNode(child, depth + 1);
+      }
+    }
+  };
+
+  for (const root of filtered.roots) {
+    renderNode(root, 0);
   }
   el.entityList.innerHTML = "";
   el.entityList.appendChild(frag);
 }
 
 // ---------------------------------------------------------------------------
-// Instantiate ServerlessGazebo
+// 6. Instantiate ServerlessGazebo
 // ---------------------------------------------------------------------------
 
 const app = new ServerlessGazebo({
@@ -622,17 +1038,23 @@ const app = new ServerlessGazebo({
   onStatusChange: (status) => {
     if (status === "ready" || status === "running") {
       hideOverlay();
-      setConnPill("connected", status === "ready" ? "mujoco live" : "sab ready");
+      setConnPill("connected", status === "ready" ? "LIVE" : "SAB");
+      renderLoadingOverlay(app.getScene()?.getLiveStats() ?? null);
     } else if (status === "error") {
-      setConnPill("error", "error");
+      setConnPill("error", "ERR");
     } else {
-      setConnPill("connecting", status);
+      setConnPill("connecting", "BOOT");
     }
   },
   onError: (err) => {
-    showOverlay("Serverless Gazebo Error", err.message, true);
+    showOverlay(
+      isFilament ? "Filament WebGL2 Error" : "Bevy WebGPU Error",
+      err.message,
+      true,
+      !isFilament,
+    );
   },
-  onSelect: (pick) => renderSelection(pick),
+  onSelect: (pick) => renderSelection(pick, null),
   onDragUpdate: (state) => {
     if (!state.active || !state.force) {
       el.dragReadout.classList.add("hidden");
@@ -649,6 +1071,10 @@ const app = new ServerlessGazebo({
     }
   },
   onPlugins: (plugins) => renderPluginsCard(plugins),
+  onSceneTree: (entities) => {
+    cachedSceneTree = entities;
+    renderEntityTree(true);
+  },
   onOdom: (odom) => renderOdom(odom),
   onCmdVel: (cmd) => renderCmdVel(cmd),
   onDriveGoal: (goal) => renderNavGoal(goal),
@@ -679,7 +1105,7 @@ const app = new ServerlessGazebo({
 });
 
 // ---------------------------------------------------------------------------
-// HUD Sync & Event Wiring
+// 7. HUD Sync, Renderer Switching & Event Wiring
 // ---------------------------------------------------------------------------
 
 function syncSettingsHud() {
@@ -740,7 +1166,7 @@ function syncStatsHud() {
     if (st.width > 0 && st.height > 0) {
       el.statRes.textContent = `${st.width}×${st.height}`;
     }
-    updateAssetStreamingBanner(st);
+    checkLoadingCompletion(st);
   }
   const hdr = app.getSabHeader();
   if (hdr) {
@@ -769,33 +1195,75 @@ if (el.btnDemoGoalBanner) {
   el.btnDemoGoalBanner.addEventListener("click", () => triggerDemoGoal());
 }
 
-function switchRenderer(nextRenderer) {
+function buildRendererSwitchUrl(nextRenderer) {
   const target = nextRenderer === "filament" ? "filament" : "bevy";
-  if (target === cfg.renderer) return;
-  app.destroy();
   const nextUrl = new URL(window.location.href);
+  if (!nextUrl.pathname || nextUrl.pathname === "/") {
+    nextUrl.pathname = "/demo/serverless_gazebo.html";
+  }
+  const selectedWorld = el.worldSelect.value || cfg.presetKey;
   nextUrl.searchParams.set("renderer", target);
-  nextUrl.searchParams.set("world", el.worldSelect.value || cfg.presetKey);
+  nextUrl.searchParams.set("world", selectedWorld);
   const activeTier = el.tierButtons.find((b) => b.classList.contains("active"));
   if (activeTier && activeTier.dataset.tier) {
     nextUrl.searchParams.set("quality", activeTier.dataset.tier);
   }
-  window.location.assign(nextUrl.toString());
+  // Drop stale world-specific overrides if user changed worlds in-session.
+  if (selectedWorld !== cfg.presetKey) {
+    nextUrl.searchParams.delete("env");
+    nextUrl.searchParams.delete("sdf");
+    nextUrl.searchParams.delete("cam");
+  }
+  return nextUrl.toString();
+}
+
+function switchRenderer(nextRenderer) {
+  const target = nextRenderer === "filament" ? "filament" : "bevy";
+  if (target === cfg.renderer || isSwitchingRenderer) return;
+  isSwitchingRenderer = true;
+
+  const nextUrl = buildRendererSwitchUrl(target);
+  setConnPill("connecting", "SW");
+  if (el.loadingOverlay && el.loadingStage) {
+    el.loadingOverlay.classList.remove("hidden", "fade-out");
+    el.loadingStage.textContent =
+      target === "filament"
+        ? "Switching to Filament WebGL2…"
+        : "Switching to Bevy WebGPU…";
+    if (el.loadingPct) el.loadingPct.textContent = "…";
+    if (el.loadingBytes) el.loadingBytes.textContent = "Reinitializing WebGL/WebGPU context…";
+  }
+
+  // Non-blocking worker teardown: never let canvas DOM teardown throw or stall navigation.
+  try {
+    app.terminateWorkerFast();
+  } catch (err) {
+    console.warn("Worker teardown warning during renderer switch:", err);
+  }
+
+  window.location.assign(nextUrl);
 }
 
 el.rendererButtons.forEach((btn) => {
   btn.addEventListener("click", () => switchRenderer(btn.dataset.renderer));
 });
 
+if (el.btnFallbackFilament) {
+  el.btnFallbackFilament.addEventListener("click", () => switchRenderer("filament"));
+}
+
 el.worldSelect.addEventListener("change", () => {
   const key = el.worldSelect.value;
   updateWorldUi(key);
-  beginAssetStreamingBanner(key);
+  resetLoadingOverlay(key, "world");
   renderPluginsCard([]);
   renderNavGoal(null);
   renderOdom(null);
   renderCmdVel(null);
-  lastEntityDigest = "";
+  cachedSceneTree = [];
+  cachedEntities = [];
+  lastTreeDigest = "";
+  renderEntityTree(true);
   void app.loadWorld(key);
 });
 
@@ -858,7 +1326,10 @@ el.btnStep.addEventListener("click", () => app.step(1));
 el.btnResetWorld.addEventListener("click", () => app.resetWorld());
 el.btnResetCam.addEventListener("click", () => app.getScene()?.resetCamera());
 el.btnScreenshot.addEventListener("click", () => app.getScene()?.saveScreenshot());
-el.btnUnselect.addEventListener("click", () => app.getScene()?.clearSelection());
+el.btnUnselect.addEventListener("click", () => {
+  app.getScene()?.clearSelection();
+  renderSelection(null, null);
+});
 el.btnFocusSel.addEventListener("click", () => {
   if (selectedEntityId !== null) app.getScene()?.focusEntity(selectedEntityId);
 });
@@ -875,44 +1346,190 @@ el.btnToggleHud.addEventListener("click", () => {
   const hidden = el.hudPanel.classList.toggle("hidden");
   el.btnToggleHud.classList.toggle("active", !hidden);
 });
+if (el.btnExpandAll) {
+  el.btnExpandAll.addEventListener("click", () => {
+    for (const k of collectAllParentKeys(lastBuiltRoots)) {
+      expandedTreeKeys.add(k);
+    }
+    renderEntityTree(true);
+  });
+}
+if (el.btnCollapseAll) {
+  el.btnCollapseAll.addEventListener("click", () => {
+    expandedTreeKeys.clear();
+    for (const r of lastBuiltRoots) {
+      expandedTreeKeys.add(r.key);
+    }
+    renderEntityTree(true);
+  });
+}
 el.entitySearch.addEventListener("input", () => {
-  renderEntityTree(cachedEntities, true);
+  renderEntityTree(true);
 });
 
-// Teleop buttons & WASD keys
+// ---------------------------------------------------------------------------
+// 8. Simultaneous Multi-Key WASD + Arrow Teleop Controller
+// ---------------------------------------------------------------------------
+
+const teleopKeys = new TeleopKeyState({
+  maxLinear: 0.8,
+  maxReverse: 0.6,
+  maxAngular: 1.2,
+});
+let teleopKeepaliveTimer = null;
+
 function publishTeleop(lin, ang) {
   app.sendCmdVel(lin, ang);
   el.teleopVel.textContent = `${lin.toFixed(1)} m/s, ${ang.toFixed(1)} r/s`;
 }
 
+function updateTeleopButtonLights(directions) {
+  for (const btn of el.teleopButtons) {
+    const dir = btn.dataset.dir;
+    if (!dir || dir === "stop") continue;
+    btn.classList.toggle("active", Boolean(directions && directions[dir]));
+  }
+}
+
+function stopTeleopKeepalive() {
+  if (teleopKeepaliveTimer !== null) {
+    clearInterval(teleopKeepaliveTimer);
+    teleopKeepaliveTimer = null;
+  }
+}
+
+function syncTeleopKeepalive() {
+  if (teleopKeys.isActive()) {
+    if (teleopKeepaliveTimer === null) {
+      teleopKeepaliveTimer = setInterval(() => {
+        if (!teleopKeys.isActive() || el.teleopSection.classList.contains("hidden")) {
+          stopTeleopKeepalive();
+          return;
+        }
+        const cur = teleopKeys.compute();
+        publishTeleop(cur.linearX, cur.angularZ);
+      }, 120);
+    }
+  } else {
+    stopTeleopKeepalive();
+  }
+}
+
+function resetAllTeleopKeys() {
+  const res = teleopKeys.clear();
+  stopTeleopKeepalive();
+  updateTeleopButtonLights(res.directions);
+  if (res.hadHeld) {
+    publishTeleop(0, 0);
+  }
+}
+
 el.teleopButtons.forEach((btn) => {
   const lin = Number(btn.dataset.lin || 0);
   const ang = Number(btn.dataset.ang || 0);
-  btn.addEventListener("pointerdown", () => publishTeleop(lin, ang));
-  if (lin !== 0 || ang !== 0) {
-    btn.addEventListener("pointerup", () => publishTeleop(0, 0));
-    btn.addEventListener("pointerleave", () => publishTeleop(0, 0));
+  const dir = btn.dataset.dir;
+  btn.addEventListener("pointerdown", () => {
+    if (dir === "stop") {
+      resetAllTeleopKeys();
+      publishTeleop(0, 0);
+      return;
+    }
+    btn.classList.add("active");
+    publishTeleop(lin, ang);
+  });
+  if (dir !== "stop") {
+    const release = () => {
+      btn.classList.remove("active");
+      const cur = teleopKeys.compute();
+      publishTeleop(cur.linearX, cur.angularZ);
+    };
+    btn.addEventListener("pointerup", release);
+    btn.addEventListener("pointerleave", release);
   }
 });
 
+function isTypingInField() {
+  const a = document.activeElement;
+  if (!a) return false;
+  const tag = a.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    Boolean(a.isContentEditable)
+  );
+}
+
 window.addEventListener("keydown", (ev) => {
-  if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+  if (isTypingInField()) return;
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
   if (el.teleopSection.classList.contains("hidden")) return;
-  const k = ev.key.toLowerCase();
-  if (k === "w") publishTeleop(0.8, 0);
-  else if (k === "s") publishTeleop(-0.6, 0);
-  else if (k === "a") publishTeleop(0, 1.2);
-  else if (k === "d") publishTeleop(0, -1.2);
-  else if (k === " ") publishTeleop(0, 0);
+
+  if (ev.key === " ") {
+    ev.preventDefault();
+    resetAllTeleopKeys();
+    publishTeleop(0, 0);
+    return;
+  }
+
+  const res = teleopKeys.keyDown(ev.key);
+  if (!res) return;
+  ev.preventDefault();
+  updateTeleopButtonLights(res.directions);
+  if (res.changed) {
+    publishTeleop(res.linearX, res.angularZ);
+  }
+  syncTeleopKeepalive();
 });
 
 window.addEventListener("keyup", (ev) => {
   if (el.teleopSection.classList.contains("hidden")) return;
-  const k = ev.key.toLowerCase();
-  if (k === "w" || k === "s" || k === "a" || k === "d") {
-    publishTeleop(0, 0);
+  const res = teleopKeys.keyUp(ev.key);
+  if (!res) return;
+  updateTeleopButtonLights(res.directions);
+  publishTeleop(res.linearX, res.angularZ);
+  syncTeleopKeepalive();
+});
+
+window.addEventListener("blur", () => {
+  resetAllTeleopKeys();
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    resetAllTeleopKeys();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 9. Boot Sequence (with WebGPU preflight + one-click Filament fallback)
+// ---------------------------------------------------------------------------
+
+async function checkWebGpuAvailable() {
+  if (typeof navigator === "undefined" || !navigator.gpu) {
+    return {
+      ok: false,
+      reason:
+        "This browser does not expose WebGPU (navigator.gpu is unavailable). Use Chrome/Edge with WebGPU enabled, or switch to Filament WebGL2.",
+    };
+  }
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    if (!adapter) {
+      return {
+        ok: false,
+        reason:
+          "WebGPU could not acquire a GPU adapter on this device. Switch to Filament WebGL2 for full hardware-accelerated rendering.",
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `WebGPU adapter check failed: ${err && err.message ? err.message : String(err)}`,
+    };
+  }
+}
 
 async function boot() {
   if (!window.crossOriginIsolated || typeof SharedArrayBuffer === "undefined") {
@@ -920,17 +1537,34 @@ async function boot() {
       "Cross-Origin Isolation Required",
       "SharedArrayBuffer requires COOP (same-origin) and COEP (require-corp). Serve with: npm run serve:serverless",
       true,
+      false,
     );
     return;
   }
 
+  if (!isFilament) {
+    const gpuCheck = await checkWebGpuAvailable();
+    if (!gpuCheck.ok) {
+      setConnPill("error", "NO GPU");
+      showOverlay("WebGPU Unavailable", gpuCheck.reason, true, true);
+      return;
+    }
+  }
+
   try {
-    beginAssetStreamingBanner(cfg.presetKey);
+    resetLoadingOverlay(cfg.presetKey, "boot");
     await app.boot();
     syncSettingsHud();
     syncStatsHud();
   } catch (err) {
     console.error("ServerlessGazebo boot failed:", err);
+    showOverlay(
+      isFilament ? "Filament WebGL2 Boot Failed" : "Bevy WebGPU Boot Failed",
+      err && err.message ? err.message : String(err),
+      true,
+      !isFilament,
+    );
+    return;
   }
 
   setInterval(() => {
@@ -943,7 +1577,7 @@ async function boot() {
     const scene = app.getScene();
     if (!scene || !scene.isMounted()) return;
     cachedEntities = scene.getSceneEntities();
-    renderEntityTree(cachedEntities);
+    renderEntityTree();
   }, 1000);
 }
 
@@ -952,13 +1586,18 @@ window.__gzServerlessDemo = {
   config: cfg,
   app,
   switchRenderer,
+  buildRendererSwitchUrl,
   getScene: () => app.getScene(),
   getTransport: () => app.getTransport(),
   loadWorld: (w) => {
     if (w in SERVERLESS_WORLD_PRESETS) {
       el.worldSelect.value = w;
       updateWorldUi(w);
-      beginAssetStreamingBanner(w);
+      resetLoadingOverlay(w, "world");
+      cachedSceneTree = [];
+      cachedEntities = [];
+      lastTreeDigest = "";
+      renderEntityTree(true);
     }
     return app.loadWorld(w);
   },
@@ -968,12 +1607,15 @@ window.__gzServerlessDemo = {
   getWorldStats: () => app.getLatestStats(),
   getSettings: () => app.getScene()?.getRendererSettings() ?? null,
   getEntities: () => app.getScene()?.getSceneEntities() ?? [],
+  getSceneTree: () => lastBuiltRoots,
+  getLoadingProgress: () => computeLoadingSnapshot(app.getScene()?.getLiveStats() ?? null),
   getSabHeader: () => app.getSabHeader(),
   getSensorCounts: () => ({ ...sensorCounts }),
   getLatestRgb: () => app.getLatestRgbFrame(),
   getLatestDepth: () => app.getLatestDepthFrame(),
   getLatestLidar: () => app.getLatestLidarFrame(),
   sendCmdVel: (lin, ang) => publishTeleop(lin, ang),
+  getHeldTeleopKeys: () => teleopKeys.getHeldKeys(),
   sendDriveGoal: (x, y, z = 0, yaw) => app.sendDriveGoal(x, y, z, yaw),
   triggerDemoGoal,
   getLoadedPlugins: () => app.getLoadedPlugins(),

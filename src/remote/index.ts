@@ -1,4 +1,12 @@
 export {
+  installGlobalAssetResolver,
+  loadStaticAssetMap,
+  resolveAssetFromMap,
+  resolveEnvMapUrl,
+  StaticAssetMap,
+  unwrapResolveApiUri,
+} from "./AssetResolver";
+export {
   BevyWasmScene,
   eulerRpyToQuat,
   parseCameraPoseParam,
@@ -12,6 +20,23 @@ export {
   TopicCallback,
   TopicInfo,
 } from "./MessagePortTransport";
+export {
+  buildSceneHierarchy,
+  FilteredSceneTree,
+  filterSceneTree,
+  isGuiOverlayEntity,
+  SceneNodeKind,
+  SceneTreeEntityInfo,
+  SceneTreeNode,
+} from "./SceneTree";
+export {
+  computeTeleopTwist,
+  normalizeTeleopKey,
+  TeleopDirections,
+  TeleopKeyConfig,
+  TeleopKeyState,
+  TeleopTwistOutput,
+} from "./TeleopController";
 export {
   createSabControl,
   createSabSensorPool,

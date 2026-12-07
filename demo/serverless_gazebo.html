@@ -9,31 +9,53 @@
   </head>
   <body>
     <div id="app">
-      <!-- Full-bleed WebGPU Viewport Container -->
+      <!-- Full-bleed Wasm Viewport Container -->
       <div id="gz-scene" class="viewport-container"></div>
 
-      <!-- Loading / Error Banner -->
-      <div id="status-overlay" class="status-overlay" role="status">
+      <!-- Real-Time Asset & Wasm Loading Progress Overlay (non-blocking topbar) -->
+      <div id="loading-overlay" class="loading-overlay" role="status" aria-live="polite">
+        <div class="loading-card glass">
+          <div class="loading-header">
+            <span class="mini-spinner"></span>
+            <span id="loading-stage" class="loading-stage">Booting Serverless Gazebo…</span>
+            <span id="loading-pct" class="loading-pct mono">0%</span>
+          </div>
+          <div class="loading-bar-track">
+            <div id="loading-bar-fill" class="loading-bar-fill" style="width: 4%"></div>
+          </div>
+          <div id="loading-bytes" class="loading-bytes mono">
+            Allocating SharedArrayBuffer &amp; initializing Wasm…
+          </div>
+        </div>
+      </div>
+
+      <!-- Error / WebGPU Fallback Banner -->
+      <div id="status-overlay" class="status-overlay hidden" role="alert">
         <div class="status-card">
           <div class="spinner" id="status-spinner"></div>
-          <div>
+          <div class="status-body">
             <div class="status-title" id="status-title">
-              Booting Serverless Gazebo (MuJoCo + Bevy WebGPU)…
+              Booting Serverless Gazebo…
             </div>
             <div class="status-detail" id="status-detail">
               Allocating SharedArrayBuffer rings and starting in-browser Wasm Worker
+            </div>
+            <div id="status-actions" class="status-actions hidden">
+              <button id="btn-fallback-filament" class="fallback-btn">
+                Switch to Filament WebGL2
+              </button>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- Top Bar -->
+      <!-- Compact Non-Shifting Top Bar (fits cleanly inside 1280px & 1024px) -->
       <header class="topbar glass">
         <div class="topbar-left">
           <div class="brand">
             <span id="brand-dot" class="brand-dot serverless-dot"></span>
             <span class="brand-name">gzweb</span>
-            <span id="brand-tag" class="brand-tag serverless-tag">Serverless MuJoCo</span>
+            <span id="brand-tag" class="brand-tag serverless-tag">Wasm</span>
           </div>
 
           <div
@@ -46,6 +68,7 @@
               id="ren-bevy"
               class="seg-btn active"
               data-renderer="bevy"
+              type="button"
               title="Bevy 0.20 WebGPU Wasm renderer"
             >
               Bevy WebGPU
@@ -54,6 +77,7 @@
               id="ren-filament"
               class="seg-btn"
               data-renderer="filament"
+              type="button"
               title="Google Filament WebGL2 Wasm renderer"
             >
               Filament WebGL2
@@ -61,81 +85,59 @@
           </div>
 
           <select id="world-select" class="world-select" title="Select world">
-            <option value="shapes">Shapes (MuJoCo Physics)</option>
-            <option value="damaged_helmet">Damaged Helmet (PBR + HDRI)</option>
-            <option value="mobile_robot">Mobile Robot (RGB-D + 3D Lidar)</option>
-            <option value="warehouse">Warehouse Intralogistics (487k tris)</option>
+            <option value="shapes">Shapes (MuJoCo)</option>
+            <option value="damaged_helmet">Damaged Helmet (PBR)</option>
+            <option value="mobile_robot">Mobile Robot (Sensors)</option>
+            <option value="warehouse">Warehouse (487k tris)</option>
           </select>
 
-          <div class="meta-pill mono" id="rtf-pill" title="MuJoCo Real-Time Factor & Sim Time">
-            RTF <strong id="val-rtf">—</strong> · <span id="val-sim-time">0.00s</span>
+          <div class="meta-pill mono rtf-pill" id="rtf-pill" title="MuJoCo Real-Time Factor & Sim Time">
+            <span class="rtf-label">RTF</span>
+            <strong id="val-rtf" class="rtf-val">—</strong>
+            <span class="rtf-sep">·</span>
+            <span id="val-sim-time" class="sim-time-val">0.00s</span>
           </div>
         </div>
 
         <div class="topbar-center">
           <div class="segmented" role="group" aria-label="Interaction mode">
-            <button id="mode-orbit" class="seg-btn active" data-mode="orbit">
+            <button id="mode-orbit" class="seg-btn active" data-mode="orbit" type="button">
               Orbit
             </button>
-            <button id="mode-select" class="seg-btn" data-mode="select">
+            <button id="mode-select" class="seg-btn" data-mode="select" type="button">
               Select
             </button>
-            <button id="mode-drag" class="seg-btn" data-mode="drag">
-              Mouse Drag
+            <button id="mode-drag" class="seg-btn" data-mode="drag" type="button">
+              Drag
             </button>
             <button
               id="mode-drive"
               class="seg-btn drive-btn"
               data-mode="drive"
+              type="button"
               title="Click floor to command /cmd_pose via upstream DriveToPoseController -> DiffDrive"
             >
               Drive To
             </button>
           </div>
-
-          <div class="divider"></div>
-
-          <div class="btn-group" role="group" aria-label="Simulation control">
-            <button id="btn-play" class="icon-btn" title="Play simulation">▶</button>
-            <button id="btn-pause" class="icon-btn" title="Pause simulation">❚❚</button>
-            <button id="btn-step" class="icon-btn" title="Step simulation">⏭</button>
-            <button id="btn-reset-world" class="icon-btn" title="Reset world">↺</button>
-          </div>
-
-          <div class="divider"></div>
-
-          <div class="btn-group" role="group" aria-label="Camera tools">
-            <button id="btn-reset-cam" class="text-btn" title="Reset camera (R)">
-              Reset View
-            </button>
-            <button id="btn-screenshot" class="text-btn" title="Save PNG snapshot">
-              Snapshot
-            </button>
-          </div>
         </div>
 
         <div class="topbar-right">
-          <button id="btn-toggle-tree" class="text-btn active" title="Toggle Entity Tree">
-            Entities
+          <button id="btn-toggle-tree" class="text-btn active" type="button" title="Toggle Entity Tree">
+            Tree
           </button>
-          <button id="btn-toggle-sensors" class="text-btn" title="Toggle Sensor Previews">
+          <button id="btn-toggle-sensors" class="text-btn" type="button" title="Toggle Sensor Previews">
             Sensors
           </button>
-          <button id="btn-toggle-hud" class="text-btn active" title="Toggle Render Settings">
-            Settings
+          <button id="btn-toggle-hud" class="text-btn active" type="button" title="Toggle Render Settings">
+            Render
           </button>
-          <div class="conn-pill" id="conn-pill">
+          <div class="conn-pill" id="conn-pill" title="Simulation connection status">
             <span class="conn-dot" id="conn-dot"></span>
-            <span id="conn-text">booting</span>
+            <span id="conn-text" class="conn-text">BOOT</span>
           </div>
         </div>
       </header>
-
-      <!-- Non-blocking Asset Streaming Indicator (shown while large worlds load) -->
-      <div id="asset-loading-pill" class="asset-loading-pill glass hidden" role="status">
-        <span class="mini-spinner"></span>
-        <span id="asset-loading-text">Streaming scene meshes…</span>
-      </div>
 
       <!-- Drive-To Mode Hint Pill -->
       <div id="drive-hint-pill" class="drive-hint-pill glass hidden" role="status">
@@ -144,29 +146,33 @@
           Click floor to send <code>/cmd_pose</code> to upstream
           <strong>DriveToPoseController → DiffDrive</strong>
         </span>
-        <button id="btn-demo-goal-banner" class="mini-btn demo-goal-btn">
+        <button id="btn-demo-goal-banner" class="mini-btn demo-goal-btn" type="button">
           Demo Goal
         </button>
       </div>
 
-      <!-- Left Panel: Entity Tree & Picked Entity Info -->
+      <!-- Left Panel: Hierarchical Entity Tree, Plugins, Teleop & Selection -->
       <aside id="entity-panel" class="side-panel left-panel glass">
         <div class="panel-header">
           <h2>Entity Tree</h2>
-          <span class="badge" id="entity-count">0</span>
+          <div class="tree-header-actions">
+            <button id="btn-expand-all" class="mini-btn" type="button" title="Expand all nodes">+</button>
+            <button id="btn-collapse-all" class="mini-btn" type="button" title="Collapse all nodes">−</button>
+            <span class="badge mono" id="entity-count">0</span>
+          </div>
         </div>
 
         <div class="search-wrap">
           <input
             id="entity-search"
             type="search"
-            placeholder="Filter entities…"
+            placeholder="Filter models, links, visuals…"
             autocomplete="off"
           />
         </div>
 
-        <div id="entity-list" class="entity-list">
-          <div class="empty-hint">Waiting for MuJoCo scene deltas…</div>
+        <div id="entity-list" class="entity-list" role="tree" aria-label="Scene Entity Tree">
+          <div class="empty-hint">Waiting for MuJoCo scene tree…</div>
         </div>
 
         <!-- Active Upstream Gazebo Plugins Card -->
@@ -176,6 +182,7 @@
             <button
               id="btn-demo-goal"
               class="mini-btn demo-goal-btn"
+              type="button"
               title="Send open-floor /cmd_pose goal to DriveToPoseController"
             >
               Demo Goal
@@ -195,18 +202,18 @@
         <!-- Teleop Mini-Pad (shown for Mobile Robot / Warehouse worlds) -->
         <div id="teleop-section" class="panel-section teleop-card hidden">
           <div class="section-title-row">
-            <h3>Robot Teleop (/cmd_vel)</h3>
+            <h3>Robot Teleop (WASD)</h3>
             <span class="mono" id="teleop-vel">0.0 m/s</span>
           </div>
           <div class="teleop-grid">
             <span></span>
-            <button class="teleop-btn" data-lin="0.8" data-ang="0" title="Forward (W)">▲</button>
+            <button class="teleop-btn" data-dir="forward" data-lin="0.8" data-ang="0" type="button" title="Forward (W / ↑)">▲</button>
             <span></span>
-            <button class="teleop-btn" data-lin="0" data-ang="1.2" title="Turn Left (A)">◀</button>
-            <button class="teleop-btn stop-btn" data-lin="0" data-ang="0" title="Stop (Space)">■</button>
-            <button class="teleop-btn" data-lin="0" data-ang="-1.2" title="Turn Right (D)">▶</button>
+            <button class="teleop-btn" data-dir="left" data-lin="0" data-ang="1.2" type="button" title="Turn Left (A / ←)">◀</button>
+            <button class="teleop-btn stop-btn" data-dir="stop" data-lin="0" data-ang="0" type="button" title="Stop (Space)">■</button>
+            <button class="teleop-btn" data-dir="right" data-lin="0" data-ang="-1.2" type="button" title="Turn Right (D / →)">▶</button>
             <span></span>
-            <button class="teleop-btn" data-lin="-0.6" data-ang="0" title="Reverse (S)">▼</button>
+            <button class="teleop-btn" data-dir="backward" data-lin="-0.6" data-ang="0" type="button" title="Reverse (S / ↓)">▼</button>
             <span></span>
           </div>
         </div>
@@ -215,8 +222,8 @@
           <div class="section-title-row">
             <h3>Selected Entity</h3>
             <div class="mini-actions">
-              <button id="btn-focus-sel" class="mini-btn" disabled>Focus</button>
-              <button id="btn-unselect" class="mini-btn" disabled>Clear</button>
+              <button id="btn-focus-sel" class="mini-btn" type="button" disabled>Focus</button>
+              <button id="btn-unselect" class="mini-btn" type="button" disabled>Clear</button>
             </div>
           </div>
           <div id="selection-info" class="kv-grid">
@@ -235,16 +242,16 @@
       <aside id="hud-panel" class="side-panel right-panel glass">
         <div class="panel-header">
           <h2>Render Settings</h2>
-          <button id="btn-reset-defaults" class="mini-btn">Reset</button>
+          <button id="btn-reset-defaults" class="mini-btn" type="button">Reset</button>
         </div>
 
         <div class="panel-section">
           <div class="section-label">Quality Tier</div>
           <div class="tier-grid" id="tier-buttons">
-            <button class="tier-btn" data-tier="low">Low</button>
-            <button class="tier-btn active" data-tier="medium">Medium</button>
-            <button class="tier-btn" data-tier="high">High</button>
-            <button class="tier-btn" data-tier="ultra">Ultra</button>
+            <button class="tier-btn" data-tier="low" type="button">Low</button>
+            <button class="tier-btn active" data-tier="medium" type="button">Medium</button>
+            <button class="tier-btn" data-tier="high" type="button">High</button>
+            <button class="tier-btn" data-tier="ultra" type="button">Ultra</button>
           </div>
         </div>
 
@@ -376,13 +383,27 @@
         </div>
       </section>
 
-      <!-- Bottom Hints Strip -->
-      <footer class="hint-bar glass">
-        <span id="hint-engine"><strong>Zero Server</strong> 100% In-Browser MuJoCo + Bevy WebGPU</span>
-        <span><strong>Left-Drag</strong> Orbit</span>
-        <span><strong>Alt + Drag</strong> MouseDrag Wrench</span>
-        <span><strong>W/A/S/D</strong> Drive Robot</span>
-      </footer>
+      <!-- Floating Bottom Simulation Control Pill (Gazebo Sim style) -->
+      <div id="sim-controls-pill" class="sim-controls-pill glass" role="toolbar" aria-label="Simulation and camera controls">
+        <div class="btn-group" role="group" aria-label="Simulation control">
+          <button id="btn-play" class="icon-btn" type="button" title="Play simulation">▶</button>
+          <button id="btn-pause" class="icon-btn" type="button" title="Pause simulation">❚❚</button>
+          <button id="btn-step" class="icon-btn" type="button" title="Step simulation">⏭</button>
+          <button id="btn-reset-world" class="icon-btn" type="button" title="Reset world">↺</button>
+        </div>
+        <div class="divider"></div>
+        <div class="btn-group" role="group" aria-label="Camera tools">
+          <button id="btn-reset-cam" class="text-btn" type="button" title="Reset camera (R)">
+            Reset View
+          </button>
+          <button id="btn-screenshot" class="text-btn" type="button" title="Save PNG snapshot">
+            Snapshot
+          </button>
+        </div>
+        <span id="hint-engine" class="pill-engine-hint">
+          <strong>Zero Server</strong> MuJoCo + Bevy WebGPU
+        </span>
+      </div>
     </div>
 
     <script type="module" src="./serverless_gazebo.js"></script>

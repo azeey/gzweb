@@ -1,4 +1,10 @@
 import {
+  installGlobalAssetResolver,
+  loadStaticAssetMap,
+  resolveEnvMapUrl,
+  StaticAssetMap,
+} from "./AssetResolver";
+import {
   BevyWasmScene,
   eulerRpyToQuat,
   parseCameraPoseParam,
@@ -18,6 +24,7 @@ import {
   SAB_SENSOR_POOL_DEFAULT_BYTES,
   SabControlHeaderInfo,
 } from "./SabRing";
+import { SceneTreeEntityInfo } from "./SceneTree";
 import {
   BevyWasmExports,
   PoseTuple,
@@ -191,6 +198,10 @@ export interface ServerlessGazeboConfig {
   filamentPkgUrl?: string;
   /** HTTP origin/base for static assets. Defaults to `window.location.origin`. */
   assetBaseUrl?: string;
+  /** Optional static asset map URL (defaults to `/assets/asset-map.json`). Pass `""` to skip fetch. */
+  assetMapUrl?: string;
+  /** Optional pre-loaded static asset map (skips fetching `assetMapUrl`). */
+  staticAssetMap?: StaticAssetMap | null;
   /** Optional HDR environment map URL. */
   envMapUrl?: string;
   /** Initial rendering quality tier. Defaults to `"medium"`. */
@@ -240,6 +251,7 @@ export interface ServerlessGazeboConfig {
   onLidarFrame?: (frame: SensorLidarFrame) => void;
   onTopics?: (topics: TopicInfo[]) => void;
   onPlugins?: (plugins: LoadedPluginInfo[]) => void;
+  onSceneTree?: (entities: SceneTreeEntityInfo[]) => void;
   onOdom?: (odom: OdometryData) => void;
   onCmdVel?: (cmd: CmdVelData) => void;
   onDriveGoal?: (goal: NavGoalData) => void;
@@ -312,6 +324,8 @@ export class ServerlessGazebo {
   private latestDepth: SensorDepthFrame | null = null;
   private latestLidar: SensorLidarFrame | null = null;
   private loadedPlugins: LoadedPluginInfo[] = [];
+  private sceneTreeEntities: SceneTreeEntityInfo[] = [];
+  private staticAssetMap: StaticAssetMap | null = null;
   private latestOdom: OdometryData | null = null;
   private latestCmdVel: CmdVelData | null = null;
   private activeGoal: NavGoalData | null = null;
@@ -399,6 +413,14 @@ export class ServerlessGazebo {
     return this.loadedPlugins;
   }
 
+  public getSceneTreeEntities(): SceneTreeEntityInfo[] {
+    return this.sceneTreeEntities;
+  }
+
+  public getStaticAssetMap(): StaticAssetMap | null {
+    return this.staticAssetMap;
+  }
+
   public getLatestOdom(): OdometryData | null {
     return this.latestOdom;
   }
@@ -440,6 +462,20 @@ export class ServerlessGazebo {
     }
 
     try {
+      // 0. Load static /assets/asset-map.json BEFORE booting Filament or Bevy
+      //    so globalThis.__gzResolveAssetUrl(uri) resolves assets directly with
+      //    zero /assets/resolve round-trips on static hosts (Netlify --no-build).
+      if (this.config.staticAssetMap !== undefined) {
+        this.staticAssetMap = this.config.staticAssetMap;
+      } else if (this.config.assetMapUrl !== "") {
+        const mapUrl = this.config.assetMapUrl ?? "/assets/asset-map.json";
+        this.staticAssetMap = await loadStaticAssetMap(
+          mapUrl,
+          this.config.fetchFn,
+        );
+      }
+      installGlobalAssetResolver(this.staticAssetMap);
+
       this.sabControl = createSabControl(
         this.config.sabControlBytes ?? SAB_CONTROL_DEFAULT_BYTES,
       );
@@ -456,6 +492,11 @@ export class ServerlessGazebo {
             "/filament_pkg"
           : this.config.wasmPkgUrl ?? "/pkg";
 
+      const resolvedEnvMapUrl = resolveEnvMapUrl(
+        this.config.envMapUrl,
+        this.staticAssetMap,
+      );
+
       this.scene = new BevyWasmScene({
         renderer: this.rendererKind,
         elementId: this.config.elementId ?? "gz-scene",
@@ -463,7 +504,7 @@ export class ServerlessGazebo {
         sabControl: this.sabControl,
         sabSensorPool: this.sabSensorPool,
         assetBaseUrl: this.assetBaseUrl,
-        envMapUrl: this.config.envMapUrl ?? "",
+        envMapUrl: resolvedEnvMapUrl,
         wasmPkgUrl: pkgUrl,
         quality: this.config.quality ?? "medium",
         worldName: this.worldName,
@@ -513,7 +554,12 @@ export class ServerlessGazebo {
           }
           const topics = this.portTransport.getAvailableTopics();
           const plugins = this.portTransport.getLoadedPlugins();
+          const treeEntities = this.portTransport.getSceneTreeEntities();
           this.loadedPlugins = plugins;
+          if (treeEntities.length > 0) {
+            this.sceneTreeEntities = treeEntities;
+            this.config.onSceneTree?.(treeEntities);
+          }
           this.detectNavTopics(topics, plugins);
           this.config.onTopics?.(topics);
           this.config.onPlugins?.(plugins);
@@ -522,6 +568,10 @@ export class ServerlessGazebo {
         } else if (st === "error") {
           this.setStatus("error");
         }
+      });
+
+      this.portTransport.onSceneInfo((payload) => {
+        this.handleSceneInfo(payload);
       });
 
       this.portTransport.onError((msg) => {
@@ -612,6 +662,7 @@ export class ServerlessGazebo {
     this.latestDepth = null;
     this.latestLidar = null;
     this.loadedPlugins = [];
+    this.sceneTreeEntities = [];
     this.latestOdom = null;
     this.latestCmdVel = null;
     this.activeGoal = null;
@@ -633,7 +684,9 @@ export class ServerlessGazebo {
     });
 
     const parsedPose = parseCameraPoseParam(spec.cameraPose);
-    this.scene?.setEnvMap(spec.envMapUrl ?? "");
+    this.scene?.setEnvMap(
+      resolveEnvMapUrl(spec.envMapUrl, this.staticAssetMap),
+    );
     this.applyViewOverrides(
       parsedPose,
       spec.iblIntensity ?? null,
@@ -750,6 +803,36 @@ export class ServerlessGazebo {
   }
 
   /**
+   * Immediately terminates the MuJoCo Web Worker and disconnects MessagePort
+   * without mutating the active WebGL2/WebGPU canvas (safe right before page
+   * navigation when switching renderers).
+   */
+  public terminateWorkerFast(): void {
+    this.destroyed = true;
+    this.booted = false;
+    try {
+      this.clearTopicSubscriptions();
+    } catch {
+      // Best-effort cleanup before unload.
+    }
+    if (this.worker) {
+      try {
+        this.worker.onerror = null;
+        this.worker.onmessage = null;
+        this.worker.terminate();
+      } catch {
+        // Ignore worker teardown error during navigation.
+      }
+      this.worker = null;
+    }
+    try {
+      this.portTransport.disconnect();
+    } catch {
+      // Ignore port teardown error during navigation.
+    }
+  }
+
+  /**
    * Terminates the Worker, disconnects MessagePort transport, and unmounts Bevy.
    */
   public destroy(): void {
@@ -862,6 +945,9 @@ export class ServerlessGazebo {
   private subscribeDefaultWorldTopics(world: string): void {
     const w = world || "default";
     this.subscribeOnce(`/world/${w}/stats`, (data) => this.handleStats(data));
+    this.subscribeOnce(`/world/${w}/scene/info`, (data) =>
+      this.handleSceneInfo(data),
+    );
     this.subscribeOnce("/camera", (data) => this.handleRgb("/camera", data));
     this.subscribeOnce("/rgbd_camera/image", (data) =>
       this.handleRgb("/rgbd_camera/image", data),
@@ -919,6 +1005,8 @@ export class ServerlessGazebo {
       if (!t || this.subscribedTopics.has(t)) continue;
       if (t.endsWith("/stats") || mt.includes("worldstatistics")) {
         this.subscribeOnce(t, (d) => this.handleStats(d));
+      } else if (t.endsWith("/scene/info")) {
+        this.subscribeOnce(t, (d) => this.handleSceneInfo(d));
       } else if (
         t === "/odom" ||
         t.endsWith("/odom") ||
@@ -947,6 +1035,19 @@ export class ServerlessGazebo {
       ) {
         this.subscribeOnce(t, (d) => this.handleLidar(t, d));
       }
+    }
+  }
+
+  private handleSceneInfo(data: any): void {
+    if (!data || typeof data !== "object") return;
+    const list = Array.isArray(data.entities)
+      ? data.entities
+      : Array.isArray(data.scene?.entities)
+        ? data.scene.entities
+        : null;
+    if (list && list.length > 0) {
+      this.sceneTreeEntities = list as SceneTreeEntityInfo[];
+      this.config.onSceneTree?.(this.sceneTreeEntities);
     }
   }
 
