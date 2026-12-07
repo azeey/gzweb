@@ -106,6 +106,7 @@ export {
   extractGlbGazeboAabb,
   extractStlGazeboAabb,
   MAX_COLLISION_MESH_BYTES,
+  MAX_STATIC_COLLISION_MESH_BYTES,
   sanitizeColladaXml,
   stripXmlComments,
 } from "./SdfAssetPipeline";

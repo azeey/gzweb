@@ -86,12 +86,20 @@ const REGISTERED_ASSET_EXTS = new Set([
 ]);
 
 /**
- * Maximum size (bytes) of an `.stl` or `.obj` collision mesh shipped raw into
- * MuJoCo WASM MEMFS. Larger CAD meshes (such as Spot's 23 MB 465k-triangle
- * payload STL) exceed MuJoCo's Wasm compile heap and are automatically replaced
- * with exact Gazebo Z-up AABB `<box>` colliders.
+ * Maximum size (bytes) of a dynamic `.stl` or `.obj` collision mesh shipped raw
+ * into MuJoCo WASM MEMFS. Larger dynamic CAD meshes (such as Spot's 23 MB
+ * 465k-triangle payload STL) exceed MuJoCo's Wasm compile heap and are
+ * automatically replaced with exact Gazebo Z-up AABB `<box>` colliders.
  */
 export const MAX_COLLISION_MESH_BYTES = 512 * 1024;
+
+/**
+ * Maximum size (bytes) of a `<static>` `.stl` or `.obj` collision mesh passed
+ * through to the Wasm Worker so its concave static-mesh voxel decomposer
+ * (`TryDecomposeConcaveStaticMesh`) can carve open walkable building interiors
+ * instead of collapsing the building into a single solid AABB box.
+ */
+export const MAX_STATIC_COLLISION_MESH_BYTES = 4 * 1024 * 1024;
 
 /**
  * Strips XML comments (`<!-- ... -->`) from SDF XML so commented-out `<include>`
@@ -1168,14 +1176,31 @@ export async function finalizeSdfWorldAssets(
   }
 
   // 4. Rewrite <collision> mesh colliders (.dae/.glb/.gltf AND oversized
-  //    >512 KiB .stl/.obj -> exact AABB <box>) while preserving compact .stl/.obj
-  //    collision meshes for MuJoCo MEMFS, and stash finalized <collision> blocks
-  //    so Step 5 only rewrites visual/material URIs.
+  //    .stl/.obj -> exact AABB <box>) while preserving compact dynamic (<=512 KiB)
+  //    and static building (<=4 MiB) .stl/.obj collision meshes for MuJoCo MEMFS
+  //    (letting the worker's concave static-mesh voxel decomposer preserve open
+  //    walkable interiors), and stash finalized <collision> blocks so Step 5 only
+  //    rewrites visual/material URIs.
+  const staticRanges: Array<[number, number]> = [];
+  const modelRe = /<model\b[^>]*>[\s\S]*?<\/model>/gi;
+  let mm: RegExpExecArray | null;
+  while ((mm = modelRe.exec(expandedXml)) !== null) {
+    if (/<static\b[^>]*>\s*(?:true|1)\s*<\/static>/i.test(mm[0])) {
+      staticRanges.push([mm.index, mm.index + mm[0].length]);
+    }
+  }
+  const isOffsetInStaticModel = (offset: number): boolean => {
+    for (const [s, e] of staticRanges) {
+      if (offset >= s && offset < e) return true;
+    }
+    return false;
+  };
+
   const keptCollisionMeshes = new Set<string>();
   const stashedCollisions: string[] = [];
   expandedXml = expandedXml.replace(
     /<collision\b[^>]*>[\s\S]*?<\/collision>/gi,
-    (collisionBlock) => {
+    (collisionBlock, offset: number) => {
       let processed = collisionBlock;
       const geomMatch = collisionBlock.match(
         /<geometry\b[^>]*>[\s\S]*?<mesh\b[^>]*>[\s\S]*?<\/mesh>[\s\S]*?<\/geometry>/i,
@@ -1189,10 +1214,13 @@ export async function finalizeSdfWorldAssets(
           if (filePath) {
             const ext = extOf(filePath);
             const rawBytes = files.get(filePath);
+            const byteLimit = isOffsetInStaticModel(offset)
+              ? MAX_STATIC_COLLISION_MESH_BYTES
+              : MAX_COLLISION_MESH_BYTES;
             const isCompactPhysicsMesh =
               (ext === "stl" || ext === "obj") &&
               rawBytes !== undefined &&
-              rawBytes.byteLength <= MAX_COLLISION_MESH_BYTES;
+              rawBytes.byteLength <= byteLimit;
             if (isCompactPhysicsMesh) {
               keptCollisionMeshes.add(filePath);
               processed = collisionBlock.replace(
@@ -1207,7 +1235,7 @@ export async function finalizeSdfWorldAssets(
               } else if (!aabb && ext === "stl" && rawBytes) {
                 aabb = extractStlGazeboAabb(rawBytes);
               }
-              if ((ext === "stl" || ext === "obj") && rawBytes && rawBytes.byteLength > MAX_COLLISION_MESH_BYTES) {
+              if ((ext === "stl" || ext === "obj") && rawBytes && rawBytes.byteLength > byteLimit) {
                 const mb = (rawBytes.byteLength / (1024 * 1024)).toFixed(1);
                 warnings.push(
                   `Replaced oversized collision mesh "${filePath}" (${mb} MB) with exact AABB box collider for MuJoCo Wasm stability.`,

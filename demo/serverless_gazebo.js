@@ -973,10 +973,26 @@ function renderPluginsCard(plugins) {
     return;
   }
   el.pluginsSection.classList.remove("hidden");
+  const hasDiffDrive = plugins.some(
+    (p) =>
+      /diff.?drive/i.test(String(p.name || p.filename || "")) ||
+      (Array.isArray(p.topics) && p.topics.some((t) => String(t).includes("cmd_vel"))),
+  );
+  if (hasDiffDrive && el.teleopSection) {
+    el.teleopSection.classList.remove("hidden");
+  }
+  const hasDriveToPose = plugins.some(
+    (p) =>
+      /drive.?to.?pose/i.test(String(p.name || p.filename || "")) ||
+      (Array.isArray(p.topics) && p.topics.some((t) => String(t).includes("cmd_pose"))),
+  );
+  if (el.btnDemoGoal) {
+    el.btnDemoGoal.classList.toggle("hidden", !hasDriveToPose);
+  }
   el.pluginBadges.innerHTML = plugins
     .map((p) => {
       const shortName = String(p.name || p.filename || "plugin").replace(
-        /^gz::sim::systems::/,
+        /^(?:gz::sim|ignition::gazebo)::systems::/,
         "",
       );
       return `<div class="plugin-pill" title="${escapeHtml(p.name)} (${escapeHtml(p.filename)}) on ${escapeHtml(p.model)}">

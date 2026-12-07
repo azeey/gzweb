@@ -523,6 +523,31 @@ describe("Jetty World (%20 + commented <include>) & Spot zip (.stl + local Fuel 
     expect(res.sdfXml).toContain("<pose>0 0 0.7105 0 0 0</pose>");
   });
 
+  test("preserves medium-sized static building .stl colliders (<= 4 MiB) in virtualFiles for worker concave decomposition", async () => {
+    const buildingStlTris = Math.ceil((MAX_COLLISION_MESH_BYTES + 200 * 1024) / 50); // ~712 KiB
+    const buildingStl = makeBinaryStl(buildingStlTris);
+    const worldSdf = `<?xml version="1.0"?>
+<sdf version="1.8">
+  <world name="depot_world">
+    <model name="depot_building">
+      <static>1</static>
+      <link name="base">
+        <collision name="shell_col">
+          <geometry><mesh><uri>meshes/depot_collision.stl</uri></mesh></geometry>
+        </collision>
+      </link>
+    </model>
+  </world>
+</sdf>`;
+    const zipBytes = makeStoreZip([
+      { name: "world.sdf", data: new TextEncoder().encode(worldSdf) },
+      { name: "meshes/depot_collision.stl", data: buildingStl },
+    ]);
+    const res = await loadZippedWorld(zipBytes, { fileName: "depot.zip" });
+    expect(res.sdfXml).toContain("<uri>meshes/depot_collision.stl</uri>");
+    expect(res.virtualFiles.map((f) => f.path)).toEqual(["meshes/depot_collision.stl"]);
+  });
+
   test("bundled MeshConverter converts binary and ASCII .stl to valid Gazebo Z-up .glb", () => {
     const repoRoot = path.resolve(__dirname, "../..");
     const converterBundle = path.join(repoRoot, "dist/gzweb-mesh-converter.module.js");
