@@ -1,4 +1,5 @@
 import {
+  clearVirtualAssets,
   installGlobalAssetResolver,
   loadStaticAssetMap,
   resolveEnvMapUrl,
@@ -185,6 +186,23 @@ export interface SensorLidarFrame {
   timestampMs: number;
 }
 
+export interface VirtualFileEntry {
+  path: string;
+  bytes: Uint8Array;
+}
+
+export interface CustomWorldSpec {
+  worldName: string;
+  sdfXml: string;
+  envMapUrl?: string;
+  cameraPose?: PoseTuple | string | null;
+  iblIntensity?: number | null;
+  exposureEv?: number | null;
+  virtualFiles?: VirtualFileEntry[];
+  warnings?: string[];
+  paused?: boolean;
+}
+
 export interface ServerlessGazeboConfig {
   /** Rendering engine to mount ("bevy" WebGPU or "filament" WebGL2). Defaults to "bevy". */
   renderer?: RemoteRendererKind;
@@ -252,6 +270,7 @@ export interface ServerlessGazeboConfig {
   onTopics?: (topics: TopicInfo[]) => void;
   onPlugins?: (plugins: LoadedPluginInfo[]) => void;
   onSceneTree?: (entities: SceneTreeEntityInfo[]) => void;
+  onWarnings?: (warnings: string[]) => void;
   onOdom?: (odom: OdometryData) => void;
   onCmdVel?: (cmd: CmdVelData) => void;
   onDriveGoal?: (goal: NavGoalData) => void;
@@ -325,7 +344,10 @@ export class ServerlessGazebo {
   private latestLidar: SensorLidarFrame | null = null;
   private loadedPlugins: LoadedPluginInfo[] = [];
   private sceneTreeEntities: SceneTreeEntityInfo[] = [];
+  private latestWarnings: string[] = [];
   private staticAssetMap: StaticAssetMap | null = null;
+  private isCustomWorldActive: boolean = false;
+  private customCameraOverrideApplied: boolean = false;
   private latestOdom: OdometryData | null = null;
   private latestCmdVel: CmdVelData | null = null;
   private activeGoal: NavGoalData | null = null;
@@ -415,6 +437,10 @@ export class ServerlessGazebo {
 
   public getSceneTreeEntities(): SceneTreeEntityInfo[] {
     return this.sceneTreeEntities;
+  }
+
+  public getLatestWarnings(): string[] {
+    return this.latestWarnings;
   }
 
   public getStaticAssetMap(): StaticAssetMap | null {
@@ -546,28 +572,49 @@ export class ServerlessGazebo {
       }
 
       this.portTransport.onStatus((st) => {
-        if (st === "ready") {
-          const w = this.portTransport.getWorld();
-          if (w) {
-            this.worldName = w;
-            this.scene?.setWorldName(w);
-          }
-          const topics = this.portTransport.getAvailableTopics();
-          const plugins = this.portTransport.getLoadedPlugins();
-          const treeEntities = this.portTransport.getSceneTreeEntities();
-          this.loadedPlugins = plugins;
-          if (treeEntities.length > 0) {
-            this.sceneTreeEntities = treeEntities;
-            this.config.onSceneTree?.(treeEntities);
-          }
-          this.detectNavTopics(topics, plugins);
-          this.config.onTopics?.(topics);
-          this.config.onPlugins?.(plugins);
-          this.subscribeDiscoveredTopics(topics, plugins);
-          this.setStatus("ready");
-        } else if (st === "error") {
+        if (st === "error") {
           this.setStatus("error");
         }
+      });
+
+      this.portTransport.onReady(() => {
+        const w = this.portTransport.getWorld();
+        if (w) {
+          this.worldName = w;
+          this.scene?.setWorldName(w);
+        }
+        const topics = this.portTransport.getAvailableTopics();
+        const plugins = this.portTransport.getLoadedPlugins();
+        const treeEntities = this.portTransport.getSceneTreeEntities();
+        const warnings = this.portTransport.getReadyWarnings();
+        const readyCam = this.portTransport.getReadyCameraPose();
+
+        this.loadedPlugins = plugins;
+        if (treeEntities.length > 0) {
+          this.sceneTreeEntities = treeEntities;
+          this.config.onSceneTree?.(treeEntities);
+        }
+        if (warnings.length > 0) {
+          this.latestWarnings = warnings;
+          this.config.onWarnings?.(warnings);
+        }
+        if (
+          this.isCustomWorldActive &&
+          !this.customCameraOverrideApplied &&
+          readyCam
+        ) {
+          const parsedReadyCam = Array.isArray(readyCam)
+            ? parseCameraPoseParam(readyCam.join(" "))
+            : parseCameraPoseParam(readyCam);
+          if (parsedReadyCam) {
+            this.applyViewOverrides(parsedReadyCam, null, null);
+          }
+        }
+        this.detectNavTopics(topics, plugins);
+        this.config.onTopics?.(topics);
+        this.config.onPlugins?.(plugins);
+        this.subscribeDiscoveredTopics(topics, plugins);
+        this.setStatus("ready");
       });
 
       this.portTransport.onSceneInfo((payload) => {
@@ -654,6 +701,10 @@ export class ServerlessGazebo {
             hasDiffDrive: presetOrSpec.hasDiffDrive,
           };
 
+    clearVirtualAssets();
+    this.isCustomWorldActive = false;
+    this.customCameraOverrideApplied = false;
+    this.latestWarnings = [];
     this.worldName = spec.worldName;
     this.scene?.setWorldName(spec.worldName);
     this.scene?.clearSelection();
@@ -692,6 +743,71 @@ export class ServerlessGazebo {
       spec.iblIntensity ?? null,
       spec.exposureEv ?? null,
     );
+  }
+
+  /**
+   * Loads an arbitrary client-side uploaded SDF world (e.g. from `ZipWorldLoader`)
+   * with optional virtual collision files (`virtualFiles`) written to MuJoCo MEMFS
+   * without tearing down the active WebGPU/WebGL2 renderer.
+   */
+  public async loadCustomWorld(spec: CustomWorldSpec): Promise<void> {
+    this.isCustomWorldActive = true;
+    this.worldName = spec.worldName || "uploaded_world";
+    this.scene?.setWorldName(this.worldName);
+    this.scene?.clearSelection();
+    this.latestStats = null;
+    this.latestRgb = null;
+    this.latestDepth = null;
+    this.latestLidar = null;
+    this.loadedPlugins = [];
+    this.sceneTreeEntities = [];
+    this.latestWarnings = spec.warnings ? [...spec.warnings] : [];
+    this.latestOdom = null;
+    this.latestCmdVel = null;
+    this.activeGoal = null;
+    this.topicCounts = { cmdPose: 0, cmdVel: 0, odom: 0, reachedPose: 0 };
+    this.cmdPoseTopic = "/cmd_pose";
+    this.cmdVelTopic = "/cmd_vel";
+
+    this.clearTopicSubscriptions();
+    this.subscribeDefaultWorldTopics(this.worldName);
+
+    const virtualFilesPayload = Array.isArray(spec.virtualFiles)
+      ? spec.virtualFiles.map((vf) => ({
+          path: vf.path,
+          bytes: vf.bytes,
+        }))
+      : undefined;
+
+    this.portTransport.postRaw({
+      type: "load_world",
+      worldName: this.worldName,
+      sdfXml: spec.sdfXml,
+      assetBaseUrl: this.assetBaseUrl,
+      paused: spec.paused ?? false,
+      virtualFiles: virtualFilesPayload,
+    });
+
+    const parsedPose =
+      Array.isArray(spec.cameraPose) && spec.cameraPose.length === 7
+        ? (spec.cameraPose as PoseTuple)
+        : typeof spec.cameraPose === "string"
+          ? parseCameraPoseParam(spec.cameraPose)
+          : null;
+    this.customCameraOverrideApplied = parsedPose !== null;
+
+    this.scene?.setEnvMap(
+      spec.envMapUrl ? resolveEnvMapUrl(spec.envMapUrl) : "",
+    );
+    this.applyViewOverrides(
+      parsedPose,
+      spec.iblIntensity ?? 450,
+      spec.exposureEv ?? 9.7,
+    );
+
+    if (this.latestWarnings.length > 0) {
+      this.config.onWarnings?.(this.latestWarnings);
+    }
   }
 
   public play(): void {

@@ -41,8 +41,11 @@ export class MessagePortTransport {
   private availableTopics: TopicInfo[] = [];
   private loadedPlugins: LoadedPluginInfo[] = [];
   private sceneTreeEntities: SceneTreeEntityInfo[] = [];
+  private readyWarnings: string[] = [];
+  private readyCameraPose: number[] | string | null = null;
   private subscribers = new Map<string, Set<TopicCallback>>();
   private statusListeners = new Set<StatusCallback>();
+  private readyListeners = new Set<() => void>();
   private sceneInfoListeners = new Set<(scene: any) => void>();
   private errorListeners = new Set<(message: string) => void>();
   private nextReqId: number = 1;
@@ -76,11 +79,26 @@ export class MessagePortTransport {
     return this.sceneTreeEntities;
   }
 
+  public getReadyWarnings(): string[] {
+    return this.readyWarnings;
+  }
+
+  public getReadyCameraPose(): number[] | string | null {
+    return this.readyCameraPose;
+  }
+
   public onStatus(cb: StatusCallback): () => void {
     this.statusListeners.add(cb);
     cb(this.status);
     return () => {
       this.statusListeners.delete(cb);
+    };
+  }
+
+  public onReady(cb: () => void): () => void {
+    this.readyListeners.add(cb);
+    return () => {
+      this.readyListeners.delete(cb);
     };
   }
 
@@ -121,6 +139,8 @@ export class MessagePortTransport {
     this.availableTopics = [];
     this.loadedPlugins = [];
     this.sceneTreeEntities = [];
+    this.readyWarnings = [];
+    this.readyCameraPose = null;
     this.pendingRequests.clear();
     this.setStatus("disconnected");
   }
@@ -238,12 +258,28 @@ export class MessagePortTransport {
         if (Array.isArray(msg.entities)) {
           this.sceneTreeEntities = msg.entities as SceneTreeEntityInfo[];
         }
+        if (Array.isArray(msg.warnings)) {
+          this.readyWarnings = msg.warnings.map(String);
+        } else {
+          this.readyWarnings = [];
+        }
+        if (
+          (Array.isArray(msg.camera_pose) && msg.camera_pose.length >= 6) ||
+          typeof msg.camera_pose === "string"
+        ) {
+          this.readyCameraPose = msg.camera_pose;
+        } else {
+          this.readyCameraPose = null;
+        }
         if (this.port) {
           for (const topic of this.subscribers.keys()) {
             this.port.postMessage({ type: "sub", topic });
           }
         }
         this.setStatus("ready");
+        for (const cb of this.readyListeners) {
+          cb();
+        }
         break;
       }
       case "topics": {

@@ -619,6 +619,16 @@ function main() {
     remoteBundleSrc,
     path.join(outDir, "dist/gzweb-remote.module.js"),
   );
+  const meshConverterSrc = path.join(
+    GZWEB_ROOT,
+    "dist/gzweb-mesh-converter.module.js",
+  );
+  if (fs.existsSync(meshConverterSrc)) {
+    copyFileEnsured(
+      meshConverterSrc,
+      path.join(outDir, "dist/gzweb-mesh-converter.module.js"),
+    );
+  }
   copyMatchingFiles(
     opts.pkgDir,
     path.join(outDir, "pkg"),

@@ -1,41 +1,56 @@
-.serverless-dot {
-  background: #10b981;
-  box-shadow: 0 0 10px #10b981;
+:root {
+  --gz-orange: #f58113;
+  --gz-orange-hover: #ff942e;
+  --gz-orange-dark: #c96408;
+  --gz-blue: #2a7de1;
 }
 
-.serverless-dot.filament-mode {
-  background: #f59e0b;
-  box-shadow: 0 0 10px #f59e0b;
-}
-
-.serverless-tag {
-  background: rgba(16, 185, 129, 0.18);
-  color: #34d399;
-  border-color: rgba(52, 211, 153, 0.35);
+/* Gazebo Brand Logo Button in Top Bar */
+.gazebo-brand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px 4px 6px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 129, 19, 0.28);
+  background: rgba(245, 129, 19, 0.08);
+  color: var(--text);
+  cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.gazebo-brand-btn:hover {
+  background: rgba(245, 129, 19, 0.18);
+  border-color: rgba(245, 129, 19, 0.55);
+}
+
+.gazebo-logo-svg {
+  display: block;
   flex-shrink: 0;
 }
 
-.serverless-tag.filament-mode {
-  background: rgba(245, 158, 11, 0.18);
-  color: #fbbf24;
-  border-color: rgba(251, 191, 36, 0.4);
+.gazebo-wordmark {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.25px;
+  color: #f8fafc;
 }
 
-/* Compact, non-shifting Top Bar */
+/* Spacious, Non-Shifting Top Bar */
 .topbar {
   gap: 8px;
   padding: 0 10px;
 }
 
 .topbar-left,
-.topbar-center,
 .topbar-right {
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 
-.topbar .brand,
+.topbar .gazebo-brand-btn,
 .topbar .meta-pill,
 .topbar .conn-pill,
 .topbar .seg-btn,
@@ -46,12 +61,12 @@
 }
 
 .renderer-switcher .seg-btn {
-  padding: 4px 8px;
+  padding: 4px 9px;
   font-size: 11px;
 }
 
 .renderer-switcher .seg-btn.active[data-renderer="filament"] {
-  background: #d97706;
+  background: var(--gz-orange);
   color: #fff;
 }
 
@@ -69,7 +84,24 @@
 }
 
 .world-select:focus {
-  border-color: var(--accent);
+  border-color: var(--gz-orange);
+}
+
+.upload-zip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: rgba(245, 129, 19, 0.42);
+  background: rgba(245, 129, 19, 0.14);
+  color: #fdba74;
+  font-weight: 600;
+  padding: 4px 9px;
+}
+
+.upload-zip-btn:hover:not(:disabled) {
+  background: rgba(245, 129, 19, 0.28);
+  border-color: var(--gz-orange);
+  color: #fff;
 }
 
 /* Fixed-width tabular-nums RTF & Sim Time pill — zero horizontal jitter */
@@ -97,11 +129,353 @@
 }
 
 .conn-pill {
-  min-width: 72px;
+  min-width: 70px;
   justify-content: center;
   padding: 4px 8px;
   font-size: 10px;
   font-variant-numeric: tabular-nums;
+}
+
+/* Floating Top-Left Translucent Gazebo Viewport Tool Palette */
+.viewport-toolbar {
+  position: absolute;
+  top: 66px;
+  left: 300px;
+  height: 36px;
+  padding: 0 6px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  z-index: 27;
+  transition: left 0.18s ease;
+}
+
+body.tree-collapsed .viewport-toolbar {
+  left: 12px;
+}
+
+.tool-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.tool-btn.icon-only {
+  padding: 0;
+  width: 28px;
+  justify-content: center;
+}
+
+.tool-btn:hover {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.tool-btn.active {
+  background: var(--accent-strong);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #fff;
+}
+
+.tool-btn.drive-btn.active {
+  background: #0891b2;
+  border-color: rgba(34, 211, 238, 0.65);
+  color: #fff;
+}
+
+/* Gazebo Orange Circular Playback FAB Dock (Bottom-Left of Viewport) */
+.gz-playback-dock {
+  position: absolute;
+  bottom: 14px;
+  left: 300px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 27;
+  transition: left 0.18s ease;
+}
+
+body.tree-collapsed .gz-playback-dock {
+  left: 14px;
+}
+
+.gz-fab {
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.12s, background 0.14s, box-shadow 0.14s;
+}
+
+.gz-fab:active {
+  transform: scale(0.94);
+}
+
+.gz-fab-primary {
+  width: 38px;
+  height: 38px;
+  background: var(--gz-orange);
+  color: #fff;
+  box-shadow: 0 6px 18px rgba(245, 129, 19, 0.42);
+}
+
+.gz-fab-primary:hover {
+  background: var(--gz-orange-hover);
+  box-shadow: 0 8px 22px rgba(245, 129, 19, 0.58);
+}
+
+.gz-fab-secondary {
+  width: 32px;
+  height: 32px;
+  background: rgba(245, 129, 19, 0.22);
+  border-color: rgba(245, 129, 19, 0.62);
+  color: #ffedd5;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.gz-fab-secondary:hover {
+  background: var(--gz-orange);
+  color: #fff;
+}
+
+/* Subtle Translucent Bottom-Right Gazebo Watermark */
+.gz-watermark {
+  position: absolute;
+  bottom: 14px;
+  right: 314px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(11, 18, 30, 0.48);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  color: rgba(226, 232, 240, 0.62);
+  font-size: 11px;
+  font-weight: 500;
+  pointer-events: none;
+  z-index: 22;
+  transition: right 0.18s ease;
+}
+
+body.hud-collapsed .gz-watermark {
+  right: 14px;
+}
+
+/* About Gazebo Modal */
+.about-modal {
+  position: absolute;
+  inset: 0;
+  background: rgba(4, 9, 18, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+  padding: 20px;
+}
+
+.about-card {
+  width: min(540px, 100%);
+  border-radius: 14px;
+  background: rgba(13, 20, 32, 0.96);
+  border: 1px solid rgba(245, 129, 19, 0.35);
+  overflow: hidden;
+}
+
+.about-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--panel-border);
+}
+
+.about-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.about-header h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.about-subtitle {
+  font-size: 11px;
+  color: #fdba74;
+}
+
+.about-body {
+  padding: 14px 16px 16px;
+}
+
+.about-lead {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+.about-arch-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.arch-chip {
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.55);
+  border: 1px solid var(--panel-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.arch-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--gz-orange);
+}
+
+.arch-val {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #e2e8f0;
+}
+
+.arch-val code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #7dd3fc;
+}
+
+/* Full-Viewport Drag-and-Drop .zip Overlay */
+.dropzone-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(7, 13, 24, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 45;
+  pointer-events: none;
+}
+
+.dropzone-card {
+  padding: 28px 36px;
+  border-radius: 16px;
+  border: 2px dashed var(--gz-orange);
+  background: rgba(15, 23, 42, 0.92);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  max-width: 460px;
+}
+
+.dropzone-icon {
+  color: var(--gz-orange);
+}
+
+.dropzone-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.dropzone-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.dropzone-title code,
+.dropzone-sub code {
+  font-family: var(--font-mono);
+  color: #fdba74;
+}
+
+/* Non-blocking Toast Container */
+.toast-container {
+  position: absolute;
+  top: 66px;
+  right: 314px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 35;
+  max-width: 340px;
+  pointer-events: none;
+  transition: right 0.18s ease;
+}
+
+body.hud-collapsed .toast-container {
+  right: 14px;
+}
+
+.toast-item {
+  pointer-events: auto;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  color: var(--text);
+  font-size: 11.5px;
+  line-height: 1.35;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.toast-item.warn {
+  border-color: rgba(245, 129, 19, 0.6);
+  color: #ffedd5;
+}
+
+.toast-item.error {
+  border-color: rgba(239, 68, 68, 0.65);
+  color: #fecaca;
+}
+
+.toast-close {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
 }
 
 /* Real-Time Byte & Stage Loading Progress Overlay */
@@ -126,7 +500,7 @@
   padding: 15px 18px;
   border-radius: 12px;
   background: rgba(11, 18, 30, 0.88);
-  border: 1px solid rgba(56, 189, 248, 0.32);
+  border: 1px solid rgba(245, 129, 19, 0.35);
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.5);
   display: flex;
   flex-direction: column;
@@ -152,7 +526,7 @@
 .loading-pct {
   font-size: 12px;
   font-weight: 700;
-  color: #38bdf8;
+  color: var(--gz-orange);
   min-width: 38px;
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -169,7 +543,7 @@
 .loading-bar-fill {
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #0284c7 0%, #38bdf8 60%, #22d3ee 100%);
+  background: linear-gradient(90deg, var(--gz-orange) 0%, #fb923c 55%, #38bdf8 100%);
   transition: width 0.16s ease-out;
 }
 
@@ -186,8 +560,8 @@
   width: 14px;
   height: 14px;
   border-radius: 50%;
-  border: 2px solid rgba(56, 189, 248, 0.25);
-  border-top-color: var(--accent);
+  border: 2px solid rgba(245, 129, 19, 0.25);
+  border-top-color: var(--gz-orange);
   animation: spin 0.75s linear infinite;
   flex-shrink: 0;
 }
@@ -212,9 +586,9 @@
 .fallback-btn {
   padding: 6px 12px;
   border-radius: 7px;
-  border: 1px solid rgba(251, 191, 36, 0.55);
-  background: rgba(217, 119, 6, 0.35);
-  color: #fde68a;
+  border: 1px solid rgba(245, 129, 19, 0.65);
+  background: rgba(245, 129, 19, 0.32);
+  color: #ffedd5;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -222,19 +596,14 @@
 }
 
 .fallback-btn:hover {
-  background: rgba(217, 119, 6, 0.65);
+  background: var(--gz-orange);
   color: #fff;
 }
 
-/* Drive-To mode accent & floating hint */
-.seg-btn.drive-btn.active {
-  background: #0891b2;
-  color: #fff;
-}
-
+/* Drive-To Mode Floating Hint (sits cleanly below floating viewport toolbar) */
 .drive-hint-pill {
   position: absolute;
-  top: 64px;
+  top: 110px;
   left: 50%;
   transform: translateX(-50%);
   display: inline-flex;
@@ -491,10 +860,10 @@
   color: #fca5a5;
 }
 
-/* Bottom Sensor Dock (sits cleanly above floating simulation pill) */
+/* Bottom Sensor Dock (sits cleanly above bottom-left FABs without overlap) */
 .sensor-dock {
   position: absolute;
-  bottom: 58px;
+  bottom: 62px;
   left: 50%;
   transform: translateX(-50%);
   display: flex;
@@ -538,46 +907,6 @@
   display: block;
 }
 
-/* Floating Bottom Simulation Control Pill (Gazebo Sim style) */
-.sim-controls-pill {
-  position: absolute;
-  bottom: 10px;
-  left: 50%;
-  transform: translateX(-50%);
-  height: 38px;
-  padding: 0 10px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  z-index: 26;
-  white-space: nowrap;
-}
-
-.sim-controls-pill .icon-btn {
-  width: 28px;
-  height: 26px;
-  border-radius: 999px;
-}
-
-.sim-controls-pill .text-btn {
-  height: 26px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 11px;
-}
-
-.pill-engine-hint {
-  font-size: 11px;
-  color: var(--text-muted);
-  padding-left: 4px;
-  border-left: 1px solid var(--panel-border);
-}
-
-.pill-engine-hint strong {
-  color: var(--text);
-}
-
 /* Responsive compactness for 1280px & 1024px viewports */
 @media (max-width: 1360px) {
   .topbar {
@@ -585,7 +914,6 @@
     padding: 0 8px;
   }
   .topbar-left,
-  .topbar-center,
   .topbar-right {
     gap: 5px;
   }
@@ -598,7 +926,7 @@
     font-size: 11px;
   }
   .world-select {
-    max-width: 168px;
+    max-width: 165px;
     font-size: 11px;
     padding: 4px 6px;
   }
@@ -608,26 +936,23 @@
   }
 }
 
-@media (max-width: 1160px) {
-  .brand-tag {
-    display: none;
-  }
+@media (max-width: 1120px) {
   .rtf-sep,
   .sim-time-val {
     display: none;
   }
-  .pill-engine-hint {
-    display: none;
-  }
   .world-select {
-    max-width: 145px;
+    max-width: 138px;
   }
-  .seg-btn {
-    padding: 4px 6px;
-    font-size: 11px;
-  }
+  .seg-btn,
   .text-btn {
     padding: 4px 6px;
     font-size: 11px;
+  }
+  .tool-label {
+    display: none;
+  }
+  .gz-watermark {
+    display: none;
   }
 }

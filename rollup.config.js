@@ -2,7 +2,7 @@
 // import typescript from '@rollup/plugin-typescript';
 import { terser } from "rollup-plugin-terser";
 import babel from "@rollup/plugin-babel";
-// import { nodeResolve } from '@rollup/plugin-node-resolve';
+import { nodeResolve } from "@rollup/plugin-node-resolve";
 //import commonjs from '@rollup/plugin-commonjs';
 
 let builds = [
@@ -128,6 +128,24 @@ let builds = [
         format: "esm",
         name: "gzwebRemote",
         file: "dist/gzweb-remote.module.js",
+      },
+    ],
+  },
+
+  // Lazy-loaded browser ES module for Collada (.dae) / OBJ (.obj + .mtl) -> GLB
+  // conversion during client-side zipped SDF uploads (zero bare specifiers).
+  {
+    input: "tsc-out/src/remote/MeshConverter.js",
+    plugins: [
+      nodeResolve({
+        browser: true,
+      }),
+      terser(),
+    ],
+    output: [
+      {
+        format: "esm",
+        file: "dist/gzweb-mesh-converter.module.js",
       },
     ],
   },

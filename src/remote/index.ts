@@ -1,10 +1,16 @@
 export {
+  clearVirtualAssets,
   installGlobalAssetResolver,
+  installVirtualAssetFetchInterceptor,
   loadStaticAssetMap,
+  lookupVirtualAsset,
+  registerVirtualAssets,
   resolveAssetFromMap,
   resolveEnvMapUrl,
   StaticAssetMap,
   unwrapResolveApiUri,
+  VIRTUAL_ASSET_PREFIX,
+  VirtualAssetEntry,
 } from "./AssetResolver";
 export {
   BevyWasmScene,
@@ -63,6 +69,7 @@ export {
 } from "./SabRing";
 export {
   CmdVelData,
+  CustomWorldSpec,
   NavGoalData,
   OdometryData,
   SensorDepthFrame,
@@ -73,9 +80,20 @@ export {
   ServerlessGazeboConfig,
   ServerlessWorldPreset,
   TopicCounters,
+  VirtualFileEntry,
   WorkerLike,
   WorldStats,
 } from "./ServerlessGazebo";
+export {
+  ConvertedMeshResult,
+  expandSdfIncludes,
+  extractZipEntries,
+  GazeboAabb,
+  LoadedZipWorld,
+  loadZippedWorld,
+  MeshConverterFn,
+  ZipWorldLoadOptions,
+} from "./ZipWorldLoader";
 export {
   BevyWasmExports,
   BevyWasmSceneConfig,

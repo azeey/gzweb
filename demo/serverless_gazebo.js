@@ -1,23 +1,28 @@
 import {
   buildSceneHierarchy,
   filterSceneTree,
+  installVirtualAssetFetchInterceptor,
+  loadZippedWorld,
   parseCameraPoseParam,
   RENDERER_FEATURE,
   SERVERLESS_WORLD_PRESETS,
   ServerlessGazebo,
   TeleopKeyState,
+  VIRTUAL_ASSET_PREFIX,
 } from "../dist/gzweb-remote.module.js";
 
 // ---------------------------------------------------------------------------
-// 1. Real-Time Streaming Fetch Byte Tracker (installed BEFORE Wasm/assets load)
+// 1. Real-Time Streaming Fetch Byte Tracker + Virtual Asset Hook
 // ---------------------------------------------------------------------------
 
 const TRACKED_ASSET_RE =
   /\.(?:wasm|glb|gltf|stl|hdr|exr|png|jpg|jpeg|sdf)(?:$|\?)/i;
 
 const progressState = {
-  phase: "boot", // "boot" | "world" | "ready"
+  phase: "boot", // "boot" | "world" | "upload" | "ready"
   worldKey: "shapes",
+  customStage: "",
+  customDetail: "",
   startedAt: Date.now(),
   visible: true,
   maxPct: 4,
@@ -45,9 +50,17 @@ function installFetchProgressTracker() {
     const urlStr =
       typeof input === "string"
         ? input
-        : input && typeof input.url === "string"
-          ? input.url
-          : "";
+        : input instanceof URL
+          ? input.href
+          : input && typeof input.url === "string"
+            ? input.url
+            : "";
+
+    // Never double-track or delay in-memory virtual zip assets.
+    if (urlStr.includes(VIRTUAL_ASSET_PREFIX)) {
+      return nativeFetch(input, init);
+    }
+
     const isTracked = TRACKED_ASSET_RE.test(urlStr);
     if (!isTracked) {
       return nativeFetch(input, init);
@@ -134,6 +147,9 @@ function installFetchProgressTracker() {
 }
 
 installFetchProgressTracker();
+// Install virtual-asset fetch interceptor ON TOP of trackedFetch so `/__gz_virtual/...`
+// serves straight from RAM in <0.1ms with zero network requests!
+installVirtualAssetFetchInterceptor();
 
 // ---------------------------------------------------------------------------
 // 2. Query Config & DOM References
@@ -193,6 +209,14 @@ function parseQueryConfig() {
 }
 
 const el = {
+  dropzoneOverlay: document.getElementById("dropzone-overlay"),
+  toastContainer: document.getElementById("toast-container"),
+  aboutModal: document.getElementById("about-modal"),
+  btnGazeboAbout: document.getElementById("btn-gazebo-about"),
+  btnCloseAbout: document.getElementById("btn-close-about"),
+  btnUploadZip: document.getElementById("btn-upload-zip"),
+  inputUploadZip: document.getElementById("input-upload-zip"),
+  watermarkText: document.getElementById("watermark-text"),
   loadingOverlay: document.getElementById("loading-overlay"),
   loadingStage: document.getElementById("loading-stage"),
   loadingPct: document.getElementById("loading-pct"),
@@ -205,10 +229,7 @@ const el = {
   statusDetail: document.getElementById("status-detail"),
   statusActions: document.getElementById("status-actions"),
   btnFallbackFilament: document.getElementById("btn-fallback-filament"),
-  brandDot: document.getElementById("brand-dot"),
-  brandTag: document.getElementById("brand-tag"),
   lidarTitle: document.getElementById("lidar-title"),
-  hintEngine: document.getElementById("hint-engine"),
   driveHintPill: document.getElementById("drive-hint-pill"),
   driveHintText: document.getElementById("drive-hint-text"),
   btnDemoGoal: document.getElementById("btn-demo-goal"),
@@ -246,7 +267,7 @@ const el = {
   dragForceVal: document.getElementById("drag-force-val"),
   tierButtons: Array.from(document.querySelectorAll(".tier-btn")),
   modeButtons: Array.from(
-    document.querySelectorAll(".topbar-center .seg-btn[data-mode]"),
+    document.querySelectorAll("#viewport-toolbar .tool-btn[data-mode]"),
   ),
   teleopButtons: Array.from(document.querySelectorAll(".teleop-btn")),
   featIbl: document.getElementById("feat-ibl"),
@@ -265,8 +286,8 @@ const el = {
   btnPause: document.getElementById("btn-pause"),
   btnStep: document.getElementById("btn-step"),
   btnResetWorld: document.getElementById("btn-reset-world"),
-  btnResetCam: document.getElementById("btn-reset-cam"),
-  btnScreenshot: document.getElementById("btn-screenshot"),
+  btnResetView: document.getElementById("btn-reset-view"),
+  btnSnapshot: document.getElementById("btn-snapshot"),
   statFps: document.getElementById("stat-fps"),
   statMs: document.getElementById("stat-ms"),
   statRtf: document.getElementById("stat-rtf"),
@@ -294,29 +315,26 @@ el.rendererButtons.forEach((btn) => {
 
 const isFilament = cfg.renderer === "filament";
 document.title = isFilament
-  ? "Serverless In-Browser Gazebo (MuJoCo + Filament WebGL2 Wasm)"
-  : "Serverless In-Browser Gazebo (MuJoCo + Bevy 0.20 WebGPU Wasm)";
-if (el.brandDot) el.brandDot.classList.toggle("filament-mode", isFilament);
-if (el.brandTag) {
-  el.brandTag.classList.toggle("filament-mode", isFilament);
-  el.brandTag.textContent = "Wasm";
-}
+  ? "Gazebo Serverless (MuJoCo + Filament WebGL2 Wasm)"
+  : "Gazebo Serverless (MuJoCo + Bevy 0.20 WebGPU Wasm)";
 if (el.lidarTitle) {
   el.lidarTitle.textContent = isFilament
     ? "Filament BVH 3D Lidar (BEV)"
     : "WebGPU BVH 3D Lidar (BEV)";
 }
-if (el.hintEngine) {
-  el.hintEngine.innerHTML = isFilament
-    ? "<strong>Zero Server</strong> MuJoCo + Filament WebGL2"
-    : "<strong>Zero Server</strong> MuJoCo + Bevy WebGPU";
+if (el.watermarkText) {
+  el.watermarkText.textContent = isFilament
+    ? "Gazebo · MuJoCo + Filament WebGL2"
+    : "Gazebo · MuJoCo + Bevy WebGPU";
 }
 
 // ---------------------------------------------------------------------------
-// 3. Loading Progress UI State
+// 3. Toasts, About Modal & Loading Progress UI State
 // ---------------------------------------------------------------------------
 
 let activeWorldKey = cfg.presetKey;
+let activeCustomLabel = "";
+let lastUploadResult = null;
 let isSwitchingRenderer = false;
 let cachedEntities = [];
 let cachedSceneTree = [];
@@ -328,6 +346,49 @@ const expandedTreeKeys = new Set();
 const initializedExpandWorld = new Set();
 const sensorCounts = { rgb: 0, depth: 0, lidar: 0 };
 
+function showToast(message, kind = "info", durationMs = 6500) {
+  if (!el.toastContainer || !message) return;
+  const item = document.createElement("div");
+  item.className = `toast-item ${kind}`;
+  const textSpan = document.createElement("span");
+  textSpan.textContent = message;
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "toast-close";
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", () => item.remove());
+  item.appendChild(textSpan);
+  item.appendChild(closeBtn);
+  el.toastContainer.appendChild(item);
+
+  // Keep toast stack concise
+  while (el.toastContainer.children.length > 4) {
+    el.toastContainer.firstElementChild?.remove();
+  }
+  if (durationMs > 0) {
+    setTimeout(() => {
+      item.remove();
+    }, durationMs);
+  }
+}
+
+function setAboutOpen(open) {
+  if (!el.aboutModal) return;
+  el.aboutModal.classList.toggle("hidden", !open);
+}
+
+if (el.btnGazeboAbout) {
+  el.btnGazeboAbout.addEventListener("click", () => setAboutOpen(true));
+}
+if (el.btnCloseAbout) {
+  el.btnCloseAbout.addEventListener("click", () => setAboutOpen(false));
+}
+if (el.aboutModal) {
+  el.aboutModal.addEventListener("click", (ev) => {
+    if (ev.target === el.aboutModal) setAboutOpen(false);
+  });
+}
+
 function resetLoadingOverlay(worldKey, phase = "world") {
   activeWorldKey = worldKey;
   if (progressState.fadeTimer) {
@@ -336,12 +397,14 @@ function resetLoadingOverlay(worldKey, phase = "world") {
   }
   progressState.phase = phase;
   progressState.worldKey = worldKey;
+  progressState.customStage = "";
+  progressState.customDetail = "";
   progressState.startedAt = Date.now();
   progressState.visible = true;
   progressState.maxPct = 5;
   progressState.lastObservedMeshes = 0;
   progressState.lastMeshChangeMs = Date.now();
-  if (phase === "world") {
+  if (phase === "world" || phase === "upload") {
     progressState.items.clear();
     progressState.activeCount = 0;
   }
@@ -366,13 +429,15 @@ function computeLoadingSnapshot(stats) {
   }
 
   const worldLabel =
-    activeWorldKey === "warehouse"
-      ? "Warehouse"
-      : activeWorldKey === "damaged_helmet"
-        ? "Damaged Helmet"
-        : activeWorldKey === "mobile_robot"
-          ? "Mobile Robot"
-          : "Shapes";
+    activeWorldKey === "__uploaded__"
+      ? activeCustomLabel || "Uploaded World"
+      : activeWorldKey === "warehouse"
+        ? "Warehouse"
+        : activeWorldKey === "damaged_helmet"
+          ? "Damaged Helmet"
+          : activeWorldKey === "mobile_robot"
+            ? "Mobile Robot"
+            : "Shapes";
 
   const engineLabel = isFilament ? "Filament WebGL2" : "Bevy WebGPU";
   const meshes = stats ? stats.meshCount || 0 : 0;
@@ -385,14 +450,21 @@ function computeLoadingSnapshot(stats) {
       : "Allocating SharedArrayBuffer & fetching Wasm…";
   let pct = progressState.maxPct;
 
-  if (progressState.phase === "ready") {
+  if (progressState.phase === "upload" && progressState.customStage) {
+    stage = progressState.customStage;
+    detail = progressState.customDetail || "Preparing client-side SDF & meshes…";
+    pct = Math.max(progressState.maxPct, 42);
+  } else if (progressState.phase === "ready") {
     stage = `${worldLabel} ready`;
     detail =
       totalBytes > 0
         ? `Loaded ${items.length} file(s) · ${fmtMB(loadedBytes)}`
         : `${visuals} visuals · ${meshes} meshes`;
     pct = 100;
-  } else if (activeWasm > 0 || (progressState.phase === "boot" && assetItems.length === 0 && wasmItems.length > 0)) {
+  } else if (
+    activeWasm > 0 ||
+    (progressState.phase === "boot" && assetItems.length === 0 && wasmItems.length > 0)
+  ) {
     const wLoaded = wasmItems.reduce((a, b) => a + b.loaded, 0);
     const wTotal = wasmItems.reduce((a, b) => a + Math.max(b.total, b.loaded), 0);
     const ratio = wTotal > 0 ? wLoaded / wTotal : 0.2;
@@ -405,7 +477,8 @@ function computeLoadingSnapshot(stats) {
   } else if (assetItems.length > 0 && progressState.activeCount > 0) {
     const aLoaded = assetItems.reduce((a, b) => a + b.loaded, 0);
     const aTotal = assetItems.reduce((a, b) => a + Math.max(b.total, b.loaded), 0);
-    const ratio = aTotal > 0 ? aLoaded / aTotal : doneAssets / Math.max(1, assetItems.length);
+    const ratio =
+      aTotal > 0 ? aLoaded / aTotal : doneAssets / Math.max(1, assetItems.length);
     stage = `Downloading ${worldLabel} assets (${doneAssets}/${assetItems.length})…`;
     detail =
       aTotal > 0
@@ -467,7 +540,7 @@ function dismissLoadingOverlay(stats = null) {
 }
 
 function checkLoadingCompletion(stats) {
-  if (!progressState.visible) return;
+  if (!progressState.visible || progressState.phase === "upload") return;
   renderLoadingOverlay(stats);
 
   const now = Date.now();
@@ -484,7 +557,7 @@ function checkLoadingCompletion(stats) {
   const isWarehouse = activeWorldKey === "warehouse";
   const isHelmet = activeWorldKey === "damaged_helmet";
   const minMeshes = isWarehouse ? 20 : 1;
-  const settleMs = isWarehouse ? 700 : isHelmet ? 450 : 250;
+  const settleMs = isWarehouse ? 700 : isHelmet ? 450 : 300;
   const minElapsedMs = isWarehouse ? 1000 : isHelmet ? 500 : 350;
   const pendingAssets = stats
     ? Number(stats.pendingAssets ?? stats.pending_assets ?? 0)
@@ -781,7 +854,7 @@ function drawLidarFrame(frame) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Collapsible Hierarchical Entity Tree & Selection
+// 5. Collapsible Hierarchical Entity Tree & Component Inspector
 // ---------------------------------------------------------------------------
 
 const KIND_BADGE = {
@@ -834,8 +907,6 @@ function seedDefaultExpansion(roots, worldKey) {
   initializedExpandWorld.add(worldKey);
   for (const root of roots) {
     expandedTreeKeys.add(root.key);
-    // Auto-expand the primary robot model (if present) so Model -> Link -> Visual/Sensor
-    // hierarchy is visible immediately, while other models stay compact and expandable.
     for (const child of root.children) {
       if (
         child.kind === "model" &&
@@ -1075,6 +1146,14 @@ const app = new ServerlessGazebo({
     cachedSceneTree = entities;
     renderEntityTree(true);
   },
+  onWarnings: (warnings) => {
+    for (const w of warnings.slice(0, 3)) {
+      showToast(w, "warn", 7500);
+    }
+    if (warnings.length > 3) {
+      showToast(`+${warnings.length - 3} more SDF warning(s) — see console.`, "warn", 5500);
+    }
+  },
   onOdom: (odom) => renderOdom(odom),
   onCmdVel: (cmd) => renderCmdVel(cmd),
   onDriveGoal: (goal) => renderNavGoal(goal),
@@ -1105,7 +1184,146 @@ const app = new ServerlessGazebo({
 });
 
 // ---------------------------------------------------------------------------
-// 7. HUD Sync, Renderer Switching & Event Wiring
+// 7. Client-Side Zipped .sdf + Assets Upload (Button + Drag-and-Drop)
+// ---------------------------------------------------------------------------
+
+function upsertUploadedWorldOption(worldName) {
+  let opt = el.worldSelect.querySelector('option[value="__uploaded__"]');
+  if (!opt) {
+    opt = document.createElement("option");
+    opt.value = "__uploaded__";
+    el.worldSelect.appendChild(opt);
+  }
+  opt.textContent = `Uploaded: ${worldName}`;
+  el.worldSelect.value = "__uploaded__";
+}
+
+async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
+  activeCustomLabel = fileName.replace(/\.zip$/i, "");
+  resetLoadingOverlay("__uploaded__", "upload");
+  progressState.customStage = `Extracting ${fileName}…`;
+  progressState.customDetail = "Reading SDF & embedded assets locally…";
+  renderLoadingOverlay();
+
+  try {
+    const loaded = await loadZippedWorld(arrayBuffer, {
+      fileName,
+      converterModuleUrl: "/dist/gzweb-mesh-converter.module.js",
+      onProgress: (stage, detail) => {
+        progressState.customStage = stage;
+        progressState.customDetail = detail || "";
+        progressState.maxPct = Math.min(72, progressState.maxPct + 12);
+        renderLoadingOverlay();
+      },
+    });
+
+    lastUploadResult = loaded;
+    activeCustomLabel = loaded.worldName;
+    upsertUploadedWorldOption(loaded.worldName);
+
+    el.teleopSection.classList.add("hidden");
+    if (el.pluginsSection) el.pluginsSection.classList.add("hidden");
+    setSensorsVisible(false);
+    renderPluginsCard([]);
+    renderNavGoal(null);
+    renderOdom(null);
+    renderCmdVel(null);
+    cachedSceneTree = [];
+    cachedEntities = [];
+    lastTreeDigest = "";
+    renderEntityTree(true);
+
+    progressState.phase = "world";
+    progressState.customStage = "";
+    progressState.maxPct = Math.max(progressState.maxPct, 75);
+    renderLoadingOverlay();
+
+    await app.loadCustomWorld({
+      worldName: loaded.worldName,
+      sdfXml: loaded.sdfXml,
+      envMapUrl: loaded.envMapUrl,
+      cameraPose: loaded.cameraPose,
+      virtualFiles: loaded.virtualFiles,
+      warnings: loaded.warnings,
+    });
+
+    const convSummary =
+      loaded.convertedMeshes.length > 0
+        ? ` (${loaded.convertedMeshes.length} Collada/OBJ converted to GLB)`
+        : "";
+    showToast(
+      `Loaded "${loaded.worldName}" locally${convSummary} — ${loaded.assetCount} asset(s).`,
+      "info",
+      5500,
+    );
+    return loaded;
+  } catch (err) {
+    dismissLoadingOverlay();
+    const msg = err && err.message ? err.message : String(err);
+    console.error("Zip world upload failed:", err);
+    showToast(`Upload failed: ${msg}`, "error", 9000);
+    throw err;
+  }
+}
+
+async function handleZipFileUpload(file) {
+  if (!file) return null;
+  if (!/\.zip$/i.test(file.name)) {
+    showToast("Please upload a .zip archive containing an .sdf world or model.", "error", 6000);
+    return null;
+  }
+  const ab = await file.arrayBuffer();
+  return handleZipBufferUpload(ab, file.name);
+}
+
+if (el.btnUploadZip && el.inputUploadZip) {
+  el.btnUploadZip.addEventListener("click", () => {
+    el.inputUploadZip.value = "";
+    el.inputUploadZip.click();
+  });
+  el.inputUploadZip.addEventListener("change", () => {
+    const file = el.inputUploadZip.files && el.inputUploadZip.files[0];
+    if (file) {
+      void handleZipFileUpload(file);
+    }
+  });
+}
+
+let dragEnterDepth = 0;
+window.addEventListener("dragenter", (ev) => {
+  if (!ev.dataTransfer || !Array.from(ev.dataTransfer.types || []).includes("Files")) {
+    return;
+  }
+  ev.preventDefault();
+  dragEnterDepth++;
+  el.dropzoneOverlay?.classList.remove("hidden");
+});
+window.addEventListener("dragover", (ev) => {
+  if (dragEnterDepth > 0) {
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+  }
+});
+window.addEventListener("dragleave", () => {
+  if (dragEnterDepth > 0) {
+    dragEnterDepth--;
+    if (dragEnterDepth === 0) {
+      el.dropzoneOverlay?.classList.add("hidden");
+    }
+  }
+});
+window.addEventListener("drop", (ev) => {
+  dragEnterDepth = 0;
+  el.dropzoneOverlay?.classList.add("hidden");
+  const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+  if (file) {
+    ev.preventDefault();
+    void handleZipFileUpload(file);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. HUD Sync, Renderer Switching & Event Wiring
 // ---------------------------------------------------------------------------
 
 function syncSettingsHud() {
@@ -1201,14 +1419,15 @@ function buildRendererSwitchUrl(nextRenderer) {
   if (!nextUrl.pathname || nextUrl.pathname === "/") {
     nextUrl.pathname = "/demo/serverless_gazebo.html";
   }
-  const selectedWorld = el.worldSelect.value || cfg.presetKey;
+  const rawSel = el.worldSelect.value || cfg.presetKey;
+  const selectedWorld =
+    rawSel in SERVERLESS_WORLD_PRESETS ? rawSel : cfg.presetKey;
   nextUrl.searchParams.set("renderer", target);
   nextUrl.searchParams.set("world", selectedWorld);
   const activeTier = el.tierButtons.find((b) => b.classList.contains("active"));
   if (activeTier && activeTier.dataset.tier) {
     nextUrl.searchParams.set("quality", activeTier.dataset.tier);
   }
-  // Drop stale world-specific overrides if user changed worlds in-session.
   if (selectedWorld !== cfg.presetKey) {
     nextUrl.searchParams.delete("env");
     nextUrl.searchParams.delete("sdf");
@@ -1234,7 +1453,6 @@ function switchRenderer(nextRenderer) {
     if (el.loadingBytes) el.loadingBytes.textContent = "Reinitializing WebGL/WebGPU context…";
   }
 
-  // Non-blocking worker teardown: never let canvas DOM teardown throw or stall navigation.
   try {
     app.terminateWorkerFast();
   } catch (err) {
@@ -1254,6 +1472,7 @@ if (el.btnFallbackFilament) {
 
 el.worldSelect.addEventListener("change", () => {
   const key = el.worldSelect.value;
+  if (key === "__uploaded__") return;
   updateWorldUi(key);
   resetLoadingOverlay(key, "world");
   renderPluginsCard([]);
@@ -1324,8 +1543,12 @@ el.btnPlay.addEventListener("click", () => app.play());
 el.btnPause.addEventListener("click", () => app.pause());
 el.btnStep.addEventListener("click", () => app.step(1));
 el.btnResetWorld.addEventListener("click", () => app.resetWorld());
-el.btnResetCam.addEventListener("click", () => app.getScene()?.resetCamera());
-el.btnScreenshot.addEventListener("click", () => app.getScene()?.saveScreenshot());
+if (el.btnResetView) {
+  el.btnResetView.addEventListener("click", () => app.getScene()?.resetCamera());
+}
+if (el.btnSnapshot) {
+  el.btnSnapshot.addEventListener("click", () => app.getScene()?.saveScreenshot());
+}
 el.btnUnselect.addEventListener("click", () => {
   app.getScene()?.clearSelection();
   renderSelection(null, null);
@@ -1337,6 +1560,7 @@ el.btnFocusSel.addEventListener("click", () => {
 el.btnToggleTree.addEventListener("click", () => {
   const hidden = el.entityPanel.classList.toggle("hidden");
   el.btnToggleTree.classList.toggle("active", !hidden);
+  document.body.classList.toggle("tree-collapsed", hidden);
 });
 el.btnToggleSensors.addEventListener("click", () => {
   const isHidden = el.sensorDock.classList.contains("hidden");
@@ -1345,6 +1569,7 @@ el.btnToggleSensors.addEventListener("click", () => {
 el.btnToggleHud.addEventListener("click", () => {
   const hidden = el.hudPanel.classList.toggle("hidden");
   el.btnToggleHud.classList.toggle("active", !hidden);
+  document.body.classList.toggle("hud-collapsed", hidden);
 });
 if (el.btnExpandAll) {
   el.btnExpandAll.addEventListener("click", () => {
@@ -1368,7 +1593,7 @@ el.entitySearch.addEventListener("input", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 8. Simultaneous Multi-Key WASD + Arrow Teleop Controller
+// 9. Simultaneous Multi-Key WASD + Arrow Teleop Controller
 // ---------------------------------------------------------------------------
 
 const teleopKeys = new TeleopKeyState({
@@ -1461,6 +1686,10 @@ function isTypingInField() {
 }
 
 window.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && el.aboutModal && !el.aboutModal.classList.contains("hidden")) {
+    setAboutOpen(false);
+    return;
+  }
   if (isTypingInField()) return;
   if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
   if (el.teleopSection.classList.contains("hidden")) return;
@@ -1502,7 +1731,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 9. Boot Sequence (with WebGPU preflight + one-click Filament fallback)
+// 10. Boot Sequence (with WebGPU preflight + one-click Filament fallback)
 // ---------------------------------------------------------------------------
 
 async function checkWebGpuAvailable() {
@@ -1587,6 +1816,9 @@ window.__gzServerlessDemo = {
   app,
   switchRenderer,
   buildRendererSwitchUrl,
+  uploadZipBuffer: handleZipBufferUpload,
+  uploadZipFile: handleZipFileUpload,
+  getLastUploadResult: () => lastUploadResult,
   getScene: () => app.getScene(),
   getTransport: () => app.getTransport(),
   loadWorld: (w) => {
@@ -1624,6 +1856,7 @@ window.__gzServerlessDemo = {
   getActiveGoal: () => app.getActiveGoal(),
   getTopicCounts: () => app.getTopicCounts(),
   getNavTopics: () => app.getNavTopics(),
+  getWarnings: () => app.getLatestWarnings(),
 };
 
 void boot();
