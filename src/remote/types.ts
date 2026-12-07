@@ -11,7 +11,13 @@ export type QualityTier = "low" | "medium" | "high" | "ultra";
 /**
  * Interactive viewport tool mode.
  */
-export type InteractionMode = "orbit" | "select" | "drag" | "drive";
+export type InteractionMode =
+  | "orbit"
+  | "select"
+  | "translate"
+  | "rotate"
+  | "drag"
+  | "drive";
 
 /**
  * Orbit/pan/zoom mode codes matching Bevy `wasm_api::orbit_pan_zoom`.
@@ -114,6 +120,20 @@ export interface BevyWasmExports {
     ey: number,
     ez: number,
   ) => void;
+  set_transform_gizmo?: (
+    mode: number,
+    visible: boolean,
+    px: number,
+    py: number,
+    pz: number,
+    qx: number,
+    qy: number,
+    qz: number,
+    qw: number,
+    scale: number,
+    active_axis: number,
+  ) => void;
+  get_entity_pose_json?: (entity_id: number) => string;
   ray_pick: (u: number, v: number) => string;
   get_renderer_settings_json: () => string;
   get_live_stats_json: () => string;
@@ -198,6 +218,30 @@ export interface SceneEntityInfo {
   aabbMax?: Vec3Tuple;
 }
 
+export interface EntityPoseInfo {
+  found: boolean;
+  entityId: number;
+  name: string;
+  pos: Vec3Tuple;
+  quat: QuatTuple;
+  aabbMin: Vec3Tuple;
+  aabbMax: Vec3Tuple;
+  radius: number;
+}
+
+export interface EntityPoseUpdate {
+  entityId: number;
+  entityName: string;
+  position: Vec3Tuple;
+  orientation: QuatTuple;
+}
+
+export interface WorkerLogEntry {
+  level: "info" | "warn" | "error";
+  source: string;
+  message: string;
+}
+
 export interface BridgeInfo {
   session: string;
   world: string;
@@ -276,6 +320,8 @@ export interface BevyWasmSceneConfig {
   onError?: (error: Error) => void;
   /** Called whenever MouseDrag computes a wrench (before/alongside bridge publish). */
   onWrench?: (payload: WrenchPayload) => void;
+  /** Called whenever a Translate/Rotate gizmo drag updates an entity pose. */
+  onSetPose?: (update: EntityPoseUpdate) => void;
   /** Called on drag state change (active, start/end world coords, force). */
   onDragUpdate?: (state: {
     active: boolean;

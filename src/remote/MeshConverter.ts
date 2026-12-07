@@ -363,8 +363,282 @@ function computeGazeboZUpAabb(rootGz: THREE.Object3D): GazeboAabb {
 }
 
 /**
- * Converts a Collada `.dae` or Wavefront `.obj` (+ `.mtl`) file inside an
- * extracted ZIP archive to a self-contained binary `.glb` (`Uint8Array`) with
+ * Fast, direct binary & ASCII STL -> binary glTF 2.0 (`.glb`) converter in
+ * Gazebo Z-up coordinates. Avoids Three.js scene/GC overhead even on dense
+ * 450k-triangle CAD STLs (e.g. Spot payload).
+ */
+function convertStlToGlb(rawBytes: Uint8Array): ConvertedMeshResult {
+  const dv = new DataView(
+    rawBytes.buffer,
+    rawBytes.byteOffset,
+    rawBytes.byteLength,
+  );
+
+  let positions: Float32Array;
+  let normals: Float32Array;
+  let vertexCount = 0;
+
+  // Binary STL detection: >= 84 bytes and exact (or <=) triangle byte length,
+  // avoiding false positives on ASCII files starting with "solid".
+  let isBinary = false;
+  let binTriCount = 0;
+  if (rawBytes.byteLength >= 84) {
+    binTriCount = dv.getUint32(80, true);
+    const expectedLen = 84 + binTriCount * 50;
+    if (binTriCount > 0 && expectedLen <= rawBytes.byteLength && expectedLen + 64 >= rawBytes.byteLength) {
+      isBinary = true;
+    }
+  }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+
+  if (isBinary) {
+    vertexCount = binTriCount * 3;
+    positions = new Float32Array(vertexCount * 3);
+    normals = new Float32Array(vertexCount * 3);
+    let off = 84;
+    let outIdx = 0;
+    for (let t = 0; t < binTriCount; t++) {
+      let nx = dv.getFloat32(off, true);
+      let ny = dv.getFloat32(off + 4, true);
+      let nz = dv.getFloat32(off + 8, true);
+      off += 12;
+
+      const x0 = dv.getFloat32(off, true);
+      const y0 = dv.getFloat32(off + 4, true);
+      const z0 = dv.getFloat32(off + 8, true);
+      const x1 = dv.getFloat32(off + 12, true);
+      const y1 = dv.getFloat32(off + 16, true);
+      const z1 = dv.getFloat32(off + 20, true);
+      const x2 = dv.getFloat32(off + 24, true);
+      const y2 = dv.getFloat32(off + 28, true);
+      const z2 = dv.getFloat32(off + 32, true);
+      off += 38; // 36 bytes vertices + 2 bytes attribute count
+
+      let nLen = Math.hypot(nx, ny, nz);
+      if (!Number.isFinite(nLen) || nLen < 1e-6) {
+        const ax = x1 - x0;
+        const ay = y1 - y0;
+        const az = z1 - z0;
+        const bx = x2 - x0;
+        const by = y2 - y0;
+        const bz = z2 - z0;
+        nx = ay * bz - az * by;
+        ny = az * bx - ax * bz;
+        nz = ax * by - ay * bx;
+        nLen = Math.hypot(nx, ny, nz);
+      }
+      if (Number.isFinite(nLen) && nLen > 1e-6) {
+        nx /= nLen;
+        ny /= nLen;
+        nz /= nLen;
+      } else {
+        nx = 0;
+        ny = 0;
+        nz = 1;
+      }
+
+      if (x0 < minX) minX = x0;
+      if (x0 > maxX) maxX = x0;
+      if (y0 < minY) minY = y0;
+      if (y0 > maxY) maxY = y0;
+      if (z0 < minZ) minZ = z0;
+      if (z0 > maxZ) maxZ = z0;
+
+      if (x1 < minX) minX = x1;
+      if (x1 > maxX) maxX = x1;
+      if (y1 < minY) minY = y1;
+      if (y1 > maxY) maxY = y1;
+      if (z1 < minZ) minZ = z1;
+      if (z1 > maxZ) maxZ = z1;
+
+      if (x2 < minX) minX = x2;
+      if (x2 > maxX) maxX = x2;
+      if (y2 < minY) minY = y2;
+      if (y2 > maxY) maxY = y2;
+      if (z2 < minZ) minZ = z2;
+      if (z2 > maxZ) maxZ = z2;
+
+      positions[outIdx] = x0;
+      positions[outIdx + 1] = y0;
+      positions[outIdx + 2] = z0;
+      positions[outIdx + 3] = x1;
+      positions[outIdx + 4] = y1;
+      positions[outIdx + 5] = z1;
+      positions[outIdx + 6] = x2;
+      positions[outIdx + 7] = y2;
+      positions[outIdx + 8] = z2;
+
+      normals[outIdx] = nx;
+      normals[outIdx + 1] = ny;
+      normals[outIdx + 2] = nz;
+      normals[outIdx + 3] = nx;
+      normals[outIdx + 4] = ny;
+      normals[outIdx + 5] = nz;
+      normals[outIdx + 6] = nx;
+      normals[outIdx + 7] = ny;
+      normals[outIdx + 8] = nz;
+      outIdx += 9;
+    }
+  } else {
+    const text = new TextDecoder("utf-8").decode(rawBytes);
+    const posArr: number[] = [];
+    const normArr: number[] = [];
+    const vertRe =
+      /vertex\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = vertRe.exec(text)) !== null) {
+      const x = Number(m[1]);
+      const y = Number(m[2]);
+      const z = Number(m[3]);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+      posArr.push(x, y, z);
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const triCount = Math.floor(posArr.length / 9);
+    vertexCount = triCount * 3;
+    positions = new Float32Array(vertexCount * 3);
+    normals = new Float32Array(vertexCount * 3);
+    for (let t = 0; t < triCount; t++) {
+      const b = t * 9;
+      const x0 = posArr[b], y0 = posArr[b + 1], z0 = posArr[b + 2];
+      const x1 = posArr[b + 3], y1 = posArr[b + 4], z1 = posArr[b + 5];
+      const x2 = posArr[b + 6], y2 = posArr[b + 7], z2 = posArr[b + 8];
+      let nx = (y1 - y0) * (z2 - z0) - (z1 - z0) * (y2 - y0);
+      let ny = (z1 - z0) * (x2 - x0) - (x1 - x0) * (z2 - z0);
+      let nz = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+      const l = Math.hypot(nx, ny, nz);
+      if (l > 1e-6) {
+        nx /= l;
+        ny /= l;
+        nz /= l;
+      } else {
+        nx = 0;
+        ny = 0;
+        nz = 1;
+      }
+      for (let i = 0; i < 9; i++) positions[b + i] = posArr[b + i];
+      normArr.push(nx, ny, nz, nx, ny, nz, nx, ny, nz);
+    }
+    normals.set(normArr);
+  }
+
+  if (vertexCount === 0 || !Number.isFinite(minX)) {
+    throw new Error("STL mesh contains no valid triangles.");
+  }
+
+  const posBytes = positions.byteLength;
+  const normBytes = normals.byteLength;
+  const binLen = posBytes + normBytes;
+  const binPad = (4 - (binLen % 4)) % 4;
+  const binChunkLen = binLen + binPad;
+
+  const gltfJson = {
+    asset: { version: "2.0", generator: "gzweb-stl-to-glb" },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0, name: "stl_root" }],
+    materials: [
+      {
+        name: "stl_default",
+        pbrMetallicRoughness: {
+          baseColorFactor: [0.22, 0.28, 0.38, 1.0],
+          metallicFactor: 0.15,
+          roughnessFactor: 0.55,
+        },
+        doubleSided: true,
+      },
+    ],
+    buffers: [{ byteLength: binLen }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: posBytes, target: 34962 },
+      { buffer: 0, byteOffset: posBytes, byteLength: normBytes, target: 34962 },
+    ],
+    accessors: [
+      {
+        bufferView: 0,
+        componentType: 5126,
+        count: vertexCount,
+        type: "VEC3",
+        min: [minX, minY, minZ],
+        max: [maxX, maxY, maxZ],
+      },
+      {
+        bufferView: 1,
+        componentType: 5126,
+        count: vertexCount,
+        type: "VEC3",
+      },
+    ],
+    meshes: [
+      {
+        primitives: [
+          {
+            attributes: { POSITION: 0, NORMAL: 1 },
+            material: 0,
+          },
+        ],
+      },
+    ],
+  };
+
+  const jsonRaw = new TextEncoder().encode(JSON.stringify(gltfJson));
+  const jsonPad = (4 - (jsonRaw.byteLength % 4)) % 4;
+  const jsonChunkLen = jsonRaw.byteLength + jsonPad;
+  const totalBytes = 12 + 8 + jsonChunkLen + 8 + binChunkLen;
+  const out = new Uint8Array(totalBytes);
+  const outDv = new DataView(out.buffer);
+
+  // GLB Header
+  outDv.setUint32(0, 0x46546c67, true); // "glTF"
+  outDv.setUint32(4, 2, true);
+  outDv.setUint32(8, totalBytes, true);
+
+  // JSON Chunk
+  outDv.setUint32(12, jsonChunkLen, true);
+  outDv.setUint32(16, 0x4e4f534a, true); // "JSON"
+  out.set(jsonRaw, 20);
+  for (let i = 0; i < jsonPad; i++) out[20 + jsonRaw.byteLength + i] = 0x20;
+
+  // BIN Chunk
+  const binHdrOff = 20 + jsonChunkLen;
+  outDv.setUint32(binHdrOff, binChunkLen, true);
+  outDv.setUint32(binHdrOff + 4, 0x004e4942, true); // "BIN\0"
+  out.set(new Uint8Array(positions.buffer, positions.byteOffset, posBytes), binHdrOff + 8);
+  out.set(new Uint8Array(normals.buffer, normals.byteOffset, normBytes), binHdrOff + 8 + posBytes);
+
+  return {
+    glbBytes: out,
+    aabbGz: {
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      size: [
+        Math.max(0.02, maxX - minX),
+        Math.max(0.02, maxY - minY),
+        Math.max(0.02, maxZ - minZ),
+      ],
+      center: [
+        0.5 * (minX + maxX),
+        0.5 * (minY + maxY),
+        0.5 * (minZ + maxZ),
+      ],
+    },
+  };
+}
+
+/**
+ * Converts a Collada `.dae`, Wavefront `.obj` (+ `.mtl`), or `.stl` file inside
+ * an extracted archive to a self-contained binary `.glb` (`Uint8Array`) with
  * embedded PBR textures and returns its exact Gazebo Z-up AABB.
  */
 export async function convertMeshToGlb(
@@ -377,6 +651,9 @@ export async function convertMeshToGlb(
   }
 
   const ext = (meshPath.split(".").pop() || "").toLowerCase();
+  if (ext === "stl") {
+    return convertStlToGlb(rawBytes);
+  }
   const meshDir = dirnamePosix(meshPath);
   const text = new TextDecoder("utf-8").decode(rawBytes);
 

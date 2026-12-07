@@ -48,6 +48,7 @@
       <!-- Error / WebGPU Fallback Banner -->
       <div id="status-overlay" class="status-overlay hidden" role="alert">
         <div class="status-card">
+          <button id="btn-dismiss-status" class="status-dismiss-btn" type="button" title="Dismiss error" aria-label="Dismiss">&times;</button>
           <div class="spinner" id="status-spinner"></div>
           <div class="status-body">
             <div class="status-title" id="status-title">
@@ -59,6 +60,9 @@
             <div id="status-actions" class="status-actions hidden">
               <button id="btn-fallback-filament" class="fallback-btn" type="button">
                 Switch to Filament WebGL2
+              </button>
+              <button id="btn-status-dismiss" class="dismiss-action-btn" type="button">
+                Dismiss
               </button>
             </div>
           </div>
@@ -288,6 +292,10 @@
           <button id="btn-toggle-hud" class="text-btn active" type="button" title="Toggle Remote Render Settings">
             Render
           </button>
+          <button id="btn-toggle-console" class="text-btn console-toggle-btn" type="button" aria-pressed="false" title="Toggle Console Log Drawer">
+            <span>Console</span>
+            <span id="console-badge" class="console-badge hidden mono">0</span>
+          </button>
           <div class="conn-pill" id="conn-pill" title="Simulation connection status">
             <span class="conn-dot" id="conn-dot"></span>
             <span id="conn-text" class="conn-text">BOOT</span>
@@ -312,6 +320,20 @@
             </svg>
             <span class="tool-label">Select</span>
           </button>
+          <button id="mode-translate" class="tool-btn transform-btn" data-mode="translate" type="button" title="Translate selected entity (T · Hold Shift for 0.25m snap)">
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M9 2v14M2 9h14" stroke-linecap="round"/>
+              <path d="M6.8 4.2 9 2l2.2 2.2M6.8 13.8 9 16l2.2-2.2M4.2 6.8 2 9l2.2 2.2M13.8 6.8 16 9l-2.2 2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="tool-label">Translate</span>
+          </button>
+          <button id="mode-rotate" class="tool-btn transform-btn" data-mode="rotate" type="button" title="Rotate selected entity (R · Hold Shift for 15° snap)">
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M14.5 9a5.5 5.5 0 1 1-1.6-3.9" stroke-linecap="round"/>
+              <path d="M14.8 2.8v3.1h-3.1" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="tool-label">Rotate</span>
+          </button>
           <button id="mode-drag" class="tool-btn" data-mode="drag" type="button" title="Mouse Drag wrench (Alt + Drag)">
             <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
               <path d="M9 2v14M2 9h14M9 2l-2 2.2M9 2l2 2.2M9 16l-2-2.2M9 16l2-2.2M2 9l2.2-2M2 9l2.2 2M16 9l-2.2-2M16 9l-2.2 2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -335,7 +357,7 @@
         </div>
         <div class="divider"></div>
         <div class="tool-group" role="group" aria-label="Camera actions">
-          <button id="btn-reset-view" class="tool-btn icon-only" type="button" title="Reset View (R)">
+          <button id="btn-reset-view" class="tool-btn icon-only" type="button" title="Reset View (Home)">
             <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
               <path d="M3 8.5 9 3.5l6 5v6.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8.5z" stroke-linejoin="round"/>
               <path d="M7 16v-4.5h4V16"/>
@@ -441,6 +463,24 @@
           <div id="selection-info" class="kv-grid">
             <div class="empty-hint" style="grid-column: 1 / -1">
               Click an object or Alt+Drag to apply force
+            </div>
+          </div>
+          <div id="pose-inspector" class="pose-inspector hidden">
+            <div class="pose-group">
+              <span class="pose-label">Pos (m)</span>
+              <div class="pose-inputs">
+                <label class="pose-field axis-x"><span>X</span><input id="pose-px" type="number" step="0.05" /></label>
+                <label class="pose-field axis-y"><span>Y</span><input id="pose-py" type="number" step="0.05" /></label>
+                <label class="pose-field axis-z"><span>Z</span><input id="pose-pz" type="number" step="0.05" /></label>
+              </div>
+            </div>
+            <div class="pose-group">
+              <span class="pose-label">Rot (°)</span>
+              <div class="pose-inputs">
+                <label class="pose-field axis-x"><span>R</span><input id="pose-roll" type="number" step="5" /></label>
+                <label class="pose-field axis-y"><span>P</span><input id="pose-pitch" type="number" step="5" /></label>
+                <label class="pose-field axis-z"><span>Y</span><input id="pose-yaw" type="number" step="5" /></label>
+              </div>
             </div>
           </div>
           <div id="drag-readout" class="drag-readout hidden">
@@ -592,6 +632,30 @@
             <span class="mono sensor-meta" id="lidar-meta">waiting…</span>
           </div>
           <canvas id="sensor-lidar-canvas" width="240" height="160"></canvas>
+        </div>
+      </section>
+
+      <!-- Collapsible Translucent In-App Console Log Drawer -->
+      <section id="console-drawer" class="console-drawer glass hidden" aria-label="Console Log">
+        <div class="console-header">
+          <div class="console-title-group">
+            <span class="console-title">Console</span>
+            <span id="console-count" class="badge mono">0</span>
+          </div>
+          <div class="console-filters" role="group" aria-label="Log level filter">
+            <button class="console-filter-btn active" data-level="all" type="button">All</button>
+            <button class="console-filter-btn" data-level="info" type="button">Info</button>
+            <button class="console-filter-btn" data-level="warn" type="button">Warn</button>
+            <button class="console-filter-btn" data-level="error" type="button">Error</button>
+          </div>
+          <div class="console-actions">
+            <button id="btn-console-copy" class="mini-btn" type="button" title="Copy filtered logs">Copy</button>
+            <button id="btn-console-clear" class="mini-btn" type="button" title="Clear console">Clear</button>
+            <button id="btn-console-close" class="mini-btn" type="button" title="Close console">&times;</button>
+          </div>
+        </div>
+        <div id="console-log-list" class="console-log-list mono" role="log" aria-live="polite">
+          <div class="empty-hint">No log entries yet.</div>
         </div>
       </section>
 

@@ -28,11 +28,14 @@ import {
 import { SceneTreeEntityInfo } from "./SceneTree";
 import {
   BevyWasmExports,
+  EntityPoseUpdate,
   PoseTuple,
   QualityTier,
+  QuatTuple,
   RayPickResult,
   RemoteRendererKind,
   Vec3Tuple,
+  WorkerLogEntry,
 } from "./types";
 
 export interface WorkerLike {
@@ -277,6 +280,8 @@ export interface ServerlessGazeboConfig {
   onOdom?: (odom: OdometryData) => void;
   onCmdVel?: (cmd: CmdVelData) => void;
   onDriveGoal?: (goal: NavGoalData) => void;
+  onPoseChange?: (update: EntityPoseUpdate) => void;
+  onLog?: (entry: WorkerLogEntry) => void;
 }
 
 function defaultAssetBaseUrl(): string {
@@ -566,6 +571,7 @@ export class ServerlessGazebo {
           this.sendDriveGoal(pick.hitPos[0], pick.hitPos[1], 0);
         },
         onDragUpdate: this.config.onDragUpdate,
+        onSetPose: this.config.onPoseChange,
         onError: this.config.onError,
       });
 
@@ -647,6 +653,10 @@ export class ServerlessGazebo {
 
       this.portTransport.onError((msg) => {
         this.config.onError?.(new Error(msg));
+      });
+
+      this.portTransport.onLog((entry) => {
+        this.config.onLog?.(entry);
       });
 
       this.subscribeDefaultWorldTopics(this.worldName);
@@ -865,6 +875,38 @@ export class ServerlessGazebo {
       world: this.worldName,
       resetAll: true,
     });
+  }
+
+  /**
+   * Repositions or reorients an entity (dynamic or static, running or paused)
+   * via the worker `/world/<w>/set_pose` service and syncs any active gizmo.
+   */
+  public setEntityPose(
+    entityId: number,
+    entityName: string,
+    position: Vec3Tuple,
+    orientation: QuatTuple,
+  ): void {
+    if (this.scene) {
+      void this.scene.setEntityPose(entityId, entityName, position, orientation);
+      this.scene.syncTransformGizmo();
+      return;
+    }
+    this.portTransport.requestService(
+      `/world/${this.worldName || "default"}/set_pose`,
+      "gz.msgs.Pose",
+      {
+        id: entityId,
+        name: entityName,
+        position: { x: position[0], y: position[1], z: position[2] },
+        orientation: {
+          x: orientation[0],
+          y: orientation[1],
+          z: orientation[2],
+          w: orientation[3],
+        },
+      },
+    );
   }
 
   /**

@@ -7,6 +7,7 @@
  */
 
 import { SceneTreeEntityInfo } from "./SceneTree";
+import { WorkerLogEntry } from "./types";
 
 export interface MessagePortLike {
   postMessage(message: any, transfer?: any[]): void;
@@ -48,6 +49,7 @@ export class MessagePortTransport {
   private readyListeners = new Set<() => void>();
   private sceneInfoListeners = new Set<(scene: any) => void>();
   private errorListeners = new Set<(message: string) => void>();
+  private logListeners = new Set<(entry: WorkerLogEntry) => void>();
   private nextReqId: number = 1;
   private pendingRequests = new Map<number, (resp: any) => void>();
 
@@ -113,6 +115,13 @@ export class MessagePortTransport {
     this.errorListeners.add(cb);
     return () => {
       this.errorListeners.delete(cb);
+    };
+  }
+
+  public onLog(cb: (entry: WorkerLogEntry) => void): () => void {
+    this.logListeners.add(cb);
+    return () => {
+      this.logListeners.delete(cb);
     };
   }
 
@@ -323,6 +332,24 @@ export class MessagePortTransport {
         if (resolver) {
           this.pendingRequests.delete(reqId);
           resolver(msg.data ?? msg);
+        }
+        break;
+      }
+      case "log": {
+        const rawLevel = String(msg.level ?? "info").toLowerCase();
+        const level: "info" | "warn" | "error" =
+          rawLevel === "error" || rawLevel === "err"
+            ? "error"
+            : rawLevel === "warn" || rawLevel === "warning"
+              ? "warn"
+              : "info";
+        const entry: WorkerLogEntry = {
+          level,
+          source: String(msg.source ?? "sim"),
+          message: String(msg.message ?? ""),
+        };
+        for (const cb of this.logListeners) {
+          cb(entry);
         }
         break;
       }

@@ -1,8 +1,22 @@
 import {
+  cameraRayFromUv,
+  computeGizmoScale,
+  computeRotateDragQuat,
+  computeTranslateDragPos,
+  GIZMO_AXIS,
+  GIZMO_MODE,
+  GizmoAxisCode,
+  GizmoModeCode,
+  hitTestRotateGizmo,
+  hitTestTranslateGizmo,
+  Ray3,
+} from "./TransformGizmo";
+import {
   BevyWasmExports,
   BevyWasmSceneConfig,
   BridgeInfo,
   CameraPoseInfo,
+  EntityPoseInfo,
   InteractionMode,
   LiveStats,
   ORBIT_MODE,
@@ -157,6 +171,23 @@ interface ActiveDragState {
   timerId: ReturnType<typeof setInterval> | null;
 }
 
+interface ActiveGizmoDragState {
+  entityId: number;
+  entityName: string;
+  mode: GizmoModeCode;
+  axis: GizmoAxisCode;
+  scale: number;
+  startPos: Vec3Tuple;
+  startQuat: QuatTuple;
+  currentPos: Vec3Tuple;
+  currentQuat: QuatTuple;
+  startRay: Ray3;
+  startClientX: number;
+  startClientY: number;
+  lastPublishMs: number;
+  pointerId: number;
+}
+
 interface ActivePointerState {
   pointerId: number;
   button: number;
@@ -165,7 +196,7 @@ interface ActivePointerState {
   lastX: number;
   lastY: number;
   moved: boolean;
-  action: "orbit" | "pan" | "select" | "drag" | "drive";
+  action: "orbit" | "pan" | "select" | "drag" | "drive" | "gizmo";
 }
 
 /**
@@ -204,6 +235,8 @@ export class BevyWasmScene {
   private lastPick: RayPickResult | null = null;
   private pointerState: ActivePointerState | null = null;
   private dragState: ActiveDragState | null = null;
+  private gizmoDrag: ActiveGizmoDragState | null = null;
+  private hoveredGizmoAxis: GizmoAxisCode = GIZMO_AXIS.NONE;
 
   private boundHandlers: Array<{
     target: EventTarget;
@@ -423,7 +456,11 @@ export class BevyWasmScene {
     if (this.interactionMode !== mode && this.dragState) {
       this.endMouseDrag();
     }
+    if (this.interactionMode !== mode && this.gizmoDrag) {
+      this.endGizmoDrag();
+    }
     this.interactionMode = mode;
+    this.hoveredGizmoAxis = GIZMO_AXIS.NONE;
     if (this.canvas) {
       this.canvas.style.cursor =
         mode === "select" || mode === "drive"
@@ -432,6 +469,7 @@ export class BevyWasmScene {
             ? "grab"
             : "default";
     }
+    this.syncTransformGizmo();
   }
 
   public getSelectedEntityId(): number | null {
@@ -786,6 +824,7 @@ export class BevyWasmScene {
   public setSelectedEntity(entityId: number): void {
     this.selectedEntityId = entityId;
     this.wasm?.set_selected_entity(entityId);
+    this.syncTransformGizmo();
   }
 
   public selectEntityByName(name: string): boolean {
@@ -810,9 +849,14 @@ export class BevyWasmScene {
   }
 
   public clearSelection(): void {
+    if (this.gizmoDrag) {
+      this.endGizmoDrag();
+    }
     this.selectedEntityId = null;
     this.lastPick = null;
+    this.hoveredGizmoAxis = GIZMO_AXIS.NONE;
     this.wasm?.clear_selection();
+    this.setTransformGizmo(GIZMO_MODE.NONE, false, 0, 0, 0, 0, 0, 0, 1, 1, GIZMO_AXIS.NONE);
     this.config.onSelect?.(null);
   }
 
@@ -826,6 +870,256 @@ export class BevyWasmScene {
     ez: number,
   ): void {
     this.wasm?.set_force_arrow(visible, sx, sy, sz, ex, ey, ez);
+  }
+
+  public setTransformGizmo(
+    mode: GizmoModeCode,
+    visible: boolean,
+    px: number,
+    py: number,
+    pz: number,
+    qx: number,
+    qy: number,
+    qz: number,
+    qw: number,
+    scale: number,
+    activeAxis: GizmoAxisCode = GIZMO_AXIS.NONE,
+  ): void {
+    if (this.wasm && typeof this.wasm.set_transform_gizmo === "function") {
+      this.wasm.set_transform_gizmo(
+        mode >>> 0,
+        Boolean(visible),
+        px,
+        py,
+        pz,
+        qx,
+        qy,
+        qz,
+        qw,
+        scale,
+        activeAxis >>> 0,
+      );
+    }
+  }
+
+  public getEntityPose(entityId: number): EntityPoseInfo | null {
+    if (!Number.isFinite(entityId) || entityId <= 0) {
+      return null;
+    }
+    if (this.wasm && typeof this.wasm.get_entity_pose_json === "function") {
+      try {
+        const raw = JSON.parse(this.wasm.get_entity_pose_json(entityId >>> 0));
+        if (raw && raw.found) {
+          const pos: Vec3Tuple =
+            Array.isArray(raw.pos) && raw.pos.length === 3
+              ? [Number(raw.pos[0]), Number(raw.pos[1]), Number(raw.pos[2])]
+              : [0, 0, 0];
+          const quat: QuatTuple =
+            Array.isArray(raw.quat) && raw.quat.length === 4
+              ? [
+                  Number(raw.quat[0]),
+                  Number(raw.quat[1]),
+                  Number(raw.quat[2]),
+                  Number(raw.quat[3]),
+                ]
+              : [0, 0, 0, 1];
+          const aabbMin: Vec3Tuple =
+            Array.isArray(raw.aabb_min) && raw.aabb_min.length === 3
+              ? [
+                  Number(raw.aabb_min[0]),
+                  Number(raw.aabb_min[1]),
+                  Number(raw.aabb_min[2]),
+                ]
+              : [pos[0] - 0.5, pos[1] - 0.5, pos[2] - 0.5];
+          const aabbMax: Vec3Tuple =
+            Array.isArray(raw.aabb_max) && raw.aabb_max.length === 3
+              ? [
+                  Number(raw.aabb_max[0]),
+                  Number(raw.aabb_max[1]),
+                  Number(raw.aabb_max[2]),
+                ]
+              : [pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5];
+          const radius = Number(raw.radius);
+          return {
+            found: true,
+            entityId: Number(raw.entity_id ?? entityId),
+            name: String(raw.name ?? ""),
+            pos,
+            quat,
+            aabbMin,
+            aabbMax,
+            radius: Number.isFinite(radius) && radius > 0 ? radius : 0.5,
+          };
+        }
+      } catch {
+        // Fall through to scene entity snapshot fallback.
+      }
+    }
+
+    const match = this.getSceneEntities().find(
+      (e) => e.entityId === entityId || e.visualId === entityId,
+    );
+    if (!match) {
+      return null;
+    }
+    const pos: Vec3Tuple = [
+      match.worldPose[0],
+      match.worldPose[1],
+      match.worldPose[2],
+    ];
+    const quat: QuatTuple = [
+      match.worldPose[3],
+      match.worldPose[4],
+      match.worldPose[5],
+      match.worldPose[6],
+    ];
+    const aabbMin: Vec3Tuple = match.aabbMin ?? [
+      pos[0] - 0.5,
+      pos[1] - 0.5,
+      pos[2] - 0.5,
+    ];
+    const aabbMax: Vec3Tuple = match.aabbMax ?? [
+      pos[0] + 0.5,
+      pos[1] + 0.5,
+      pos[2] + 0.5,
+    ];
+    const radius = Math.max(
+      0.25,
+      0.5 *
+        Math.hypot(
+          aabbMax[0] - aabbMin[0],
+          aabbMax[1] - aabbMin[1],
+          aabbMax[2] - aabbMin[2],
+        ),
+    );
+    return {
+      found: true,
+      entityId: match.entityId || match.visualId,
+      name: match.name,
+      pos,
+      quat,
+      aabbMin,
+      aabbMax,
+      radius,
+    };
+  }
+
+  public syncTransformGizmo(
+    activeAxis: GizmoAxisCode = this.hoveredGizmoAxis,
+  ): EntityPoseInfo | null {
+    const modeCode: GizmoModeCode =
+      this.interactionMode === "translate"
+        ? GIZMO_MODE.TRANSLATE
+        : this.interactionMode === "rotate"
+          ? GIZMO_MODE.ROTATE
+          : GIZMO_MODE.NONE;
+
+    if (modeCode === GIZMO_MODE.NONE || this.selectedEntityId === null) {
+      this.setTransformGizmo(
+        GIZMO_MODE.NONE,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        GIZMO_AXIS.NONE,
+      );
+      return null;
+    }
+
+    if (this.gizmoDrag) {
+      const d = this.gizmoDrag;
+      this.setTransformGizmo(
+        d.mode,
+        true,
+        d.currentPos[0],
+        d.currentPos[1],
+        d.currentPos[2],
+        d.currentQuat[0],
+        d.currentQuat[1],
+        d.currentQuat[2],
+        d.currentQuat[3],
+        d.scale,
+        d.axis,
+      );
+      return null;
+    }
+
+    const pose = this.getEntityPose(this.selectedEntityId);
+    if (!pose || !pose.found) {
+      this.setTransformGizmo(
+        GIZMO_MODE.NONE,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        GIZMO_AXIS.NONE,
+      );
+      return null;
+    }
+    const cam = this.getCameraPose();
+    const scale = computeGizmoScale(pose, cam);
+    this.setTransformGizmo(
+      modeCode,
+      true,
+      pose.pos[0],
+      pose.pos[1],
+      pose.pos[2],
+      pose.quat[0],
+      pose.quat[1],
+      pose.quat[2],
+      pose.quat[3],
+      scale,
+      activeAxis,
+    );
+    return pose;
+  }
+
+  public async setEntityPose(
+    entityId: number,
+    entityName: string,
+    position: Vec3Tuple,
+    orientation: QuatTuple,
+  ): Promise<boolean> {
+    const update = {
+      entityId,
+      entityName,
+      position: [...position] as Vec3Tuple,
+      orientation: [...orientation] as QuatTuple,
+    };
+    this.config.onSetPose?.(update);
+
+    const transport = this.config.transport;
+    if (
+      transport &&
+      typeof transport.isMessagePortMode === "function" &&
+      transport.isMessagePortMode() &&
+      typeof transport.requestService === "function"
+    ) {
+      const targetWorld = this.worldName || transport.getWorld?.() || "default";
+      transport.requestService(`/world/${targetWorld}/set_pose`, "gz.msgs.Pose", {
+        id: entityId,
+        name: entityName,
+        position: { x: position[0], y: position[1], z: position[2] },
+        orientation: {
+          x: orientation[0],
+          y: orientation[1],
+          z: orientation[2],
+          w: orientation[3],
+        },
+      });
+      return true;
+    }
+    return false;
   }
 
   // -------------------------------------------------------------------------
@@ -1063,6 +1357,9 @@ export class BevyWasmScene {
     if (this.dragState) {
       this.endMouseDrag();
     }
+    if (this.gizmoDrag) {
+      this.endGizmoDrag();
+    }
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
@@ -1269,6 +1566,75 @@ export class BevyWasmScene {
         }
       }
 
+      const isGizmoMode =
+        pe.button === 0 &&
+        !pe.altKey &&
+        !pe.ctrlKey &&
+        (this.interactionMode === "translate" ||
+          this.interactionMode === "rotate");
+
+      if (isGizmoMode && this.selectedEntityId !== null) {
+        const uv = this.clientToUv(pe.clientX, pe.clientY);
+        const cam = this.getCameraPose();
+        const pose = this.getEntityPose(this.selectedEntityId);
+        if (uv && cam && pose && pose.found) {
+          const ray = cameraRayFromUv(cam, uv[0], uv[1]);
+          const scale = computeGizmoScale(pose, cam);
+          const modeCode: GizmoModeCode =
+            this.interactionMode === "translate"
+              ? GIZMO_MODE.TRANSLATE
+              : GIZMO_MODE.ROTATE;
+          const hitAxis =
+            modeCode === GIZMO_MODE.TRANSLATE
+              ? hitTestTranslateGizmo(ray, pose.pos, scale)
+              : hitTestRotateGizmo(ray, pose.pos, scale);
+          if (hitAxis !== GIZMO_AXIS.NONE) {
+            this.hoveredGizmoAxis = hitAxis;
+            this.gizmoDrag = {
+              entityId: pose.entityId || this.selectedEntityId,
+              entityName: pose.name || this.lastPick?.name || "",
+              mode: modeCode,
+              axis: hitAxis,
+              scale,
+              startPos: [...pose.pos] as Vec3Tuple,
+              startQuat: [...pose.quat] as QuatTuple,
+              currentPos: [...pose.pos] as Vec3Tuple,
+              currentQuat: [...pose.quat] as QuatTuple,
+              startRay: ray,
+              startClientX: pe.clientX,
+              startClientY: pe.clientY,
+              lastPublishMs: 0,
+              pointerId: pe.pointerId,
+            };
+            this.pointerState = {
+              pointerId: pe.pointerId,
+              button: pe.button,
+              downX: pe.clientX,
+              downY: pe.clientY,
+              lastX: pe.clientX,
+              lastY: pe.clientY,
+              moved: false,
+              action: "gizmo",
+            };
+            canvas.style.cursor = "grabbing";
+            this.setTransformGizmo(
+              modeCode,
+              true,
+              pose.pos[0],
+              pose.pos[1],
+              pose.pos[2],
+              pose.quat[0],
+              pose.quat[1],
+              pose.quat[2],
+              pose.quat[3],
+              scale,
+              hitAxis,
+            );
+            return;
+          }
+        }
+      }
+
       let action: ActivePointerState["action"] = "orbit";
       if (pe.button === 1 || pe.button === 2 || (pe.button === 0 && pe.shiftKey)) {
         action = "pan";
@@ -1294,7 +1660,17 @@ export class BevyWasmScene {
 
     this.addListener(canvas, "pointermove", (ev: Event) => {
       const pe = ev as PointerEvent;
-      if (!this.pointerState || this.pointerState.pointerId !== pe.pointerId) {
+      if (!this.pointerState) {
+        if (
+          this.selectedEntityId !== null &&
+          (this.interactionMode === "translate" ||
+            this.interactionMode === "rotate")
+        ) {
+          this.updateGizmoHover(pe.clientX, pe.clientY);
+        }
+        return;
+      }
+      if (this.pointerState.pointerId !== pe.pointerId) {
         return;
       }
       const dx = pe.clientX - this.pointerState.lastX;
@@ -1310,7 +1686,9 @@ export class BevyWasmScene {
         this.pointerState.moved = true;
       }
 
-      if (this.pointerState.action === "drag" && this.dragState) {
+      if (this.pointerState.action === "gizmo" && this.gizmoDrag) {
+        this.updateGizmoDrag(pe.clientX, pe.clientY, pe.shiftKey);
+      } else if (this.pointerState.action === "drag" && this.dragState) {
         this.updateMouseDrag(pe.clientX, pe.clientY);
       } else if (this.pointerState.action === "orbit") {
         this.orbitPanZoom(ORBIT_MODE.ORBIT, dx, dy);
@@ -1335,6 +1713,11 @@ export class BevyWasmScene {
       const st = this.pointerState;
       this.pointerState = null;
 
+      if (st.action === "gizmo") {
+        this.endGizmoDrag();
+        return;
+      }
+
       if (st.action === "drag") {
         this.endMouseDrag();
         return;
@@ -1355,8 +1738,8 @@ export class BevyWasmScene {
         const pick = this.rayPickAtClient(pe.clientX, pe.clientY);
         if (pick && pick.hit && (pick.entityId > 0 || pick.visualId > 0)) {
           const eid = pick.entityId || pick.visualId;
-          this.setSelectedEntity(eid);
           this.lastPick = pick;
+          this.setSelectedEntity(eid);
           this.config.onSelect?.(pick);
         } else {
           this.clearSelection();
@@ -1381,15 +1764,144 @@ export class BevyWasmScene {
     this.addListener(canvas, "keydown", (ev: Event) => {
       const ke = ev as KeyboardEvent;
       if (ke.key === "Escape") {
-        if (this.dragState) {
+        if (this.gizmoDrag) {
+          this.endGizmoDrag();
+        } else if (this.dragState) {
           this.endMouseDrag();
         } else {
           this.clearSelection();
         }
-      } else if (ke.key === "r" || ke.key === "R") {
+      } else if (ke.key === "Home") {
         this.resetCamera();
       }
     });
+  }
+
+  private updateGizmoHover(clientX: number, clientY: number): void {
+    if (this.selectedEntityId === null) return;
+    const uv = this.clientToUv(clientX, clientY);
+    const cam = this.getCameraPose();
+    const pose = this.getEntityPose(this.selectedEntityId);
+    if (!uv || !cam || !pose || !pose.found) return;
+    const ray = cameraRayFromUv(cam, uv[0], uv[1]);
+    const scale = computeGizmoScale(pose, cam);
+    const modeCode: GizmoModeCode =
+      this.interactionMode === "translate"
+        ? GIZMO_MODE.TRANSLATE
+        : GIZMO_MODE.ROTATE;
+    const axis =
+      modeCode === GIZMO_MODE.TRANSLATE
+        ? hitTestTranslateGizmo(ray, pose.pos, scale)
+        : hitTestRotateGizmo(ray, pose.pos, scale);
+    if (axis !== this.hoveredGizmoAxis) {
+      this.hoveredGizmoAxis = axis;
+      this.setTransformGizmo(
+        modeCode,
+        true,
+        pose.pos[0],
+        pose.pos[1],
+        pose.pos[2],
+        pose.quat[0],
+        pose.quat[1],
+        pose.quat[2],
+        pose.quat[3],
+        scale,
+        axis,
+      );
+      if (this.canvas) {
+        this.canvas.style.cursor = axis !== GIZMO_AXIS.NONE ? "grab" : "default";
+      }
+    }
+  }
+
+  private updateGizmoDrag(
+    clientX: number,
+    clientY: number,
+    shiftHeld: boolean,
+  ): void {
+    const drag = this.gizmoDrag;
+    if (!drag) return;
+    const uv = this.clientToUv(clientX, clientY);
+    const cam = this.getCameraPose();
+    if (!uv || !cam) return;
+    const ray = cameraRayFromUv(cam, uv[0], uv[1]);
+
+    if (drag.mode === GIZMO_MODE.TRANSLATE) {
+      const snapMeters = shiftHeld ? 0.25 : 0;
+      drag.currentPos = computeTranslateDragPos(
+        ray,
+        drag.startRay,
+        drag.startPos,
+        drag.axis,
+        snapMeters,
+      );
+    } else if (drag.mode === GIZMO_MODE.ROTATE) {
+      const snapRad = shiftHeld ? Math.PI / 12 : 0;
+      drag.currentQuat = computeRotateDragQuat(
+        ray,
+        drag.startRay,
+        drag.startPos,
+        drag.startQuat,
+        drag.axis,
+        snapRad,
+        clientX - drag.startClientX,
+      );
+    }
+
+    this.setTransformGizmo(
+      drag.mode,
+      true,
+      drag.currentPos[0],
+      drag.currentPos[1],
+      drag.currentPos[2],
+      drag.currentQuat[0],
+      drag.currentQuat[1],
+      drag.currentQuat[2],
+      drag.currentQuat[3],
+      drag.scale,
+      drag.axis,
+    );
+
+    const now = Date.now();
+    if (now - drag.lastPublishMs >= 16) {
+      drag.lastPublishMs = now;
+      void this.setEntityPose(
+        drag.entityId,
+        drag.entityName,
+        drag.currentPos,
+        drag.currentQuat,
+      );
+    }
+  }
+
+  private endGizmoDrag(): void {
+    const drag = this.gizmoDrag;
+    this.gizmoDrag = null;
+    this.hoveredGizmoAxis = GIZMO_AXIS.NONE;
+    if (this.canvas) {
+      this.canvas.style.cursor = "default";
+    }
+    if (drag) {
+      void this.setEntityPose(
+        drag.entityId,
+        drag.entityName,
+        drag.currentPos,
+        drag.currentQuat,
+      );
+      this.setTransformGizmo(
+        drag.mode,
+        true,
+        drag.currentPos[0],
+        drag.currentPos[1],
+        drag.currentPos[2],
+        drag.currentQuat[0],
+        drag.currentQuat[1],
+        drag.currentQuat[2],
+        drag.currentQuat[3],
+        drag.scale,
+        GIZMO_AXIS.NONE,
+      );
+    }
   }
 
   private intersectGroundPlaneAtClient(

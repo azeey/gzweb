@@ -27,8 +27,10 @@ import {
   LoadedCustomWorld,
   MeshConverterFn,
   normalizePosixPath,
+  resolvePathInFileMap,
   rewriteRelativeUrisInXml,
   sanitizeWorldName,
+  stripXmlComments,
   wrapStandaloneModelInWorld,
 } from "./SdfAssetPipeline";
 
@@ -802,6 +804,7 @@ export type LocalModelSdfFinder = (
 async function resolveDirectFuelFileUrisAsync(
   xml: string,
   ctx: FuelFetchContext,
+  baseDir: string = "",
 ): Promise<string> {
   const uriTagRe =
     /(<(?:uri|albedo_map|normal_map|roughness_map|metalness_map|emissive_map|environment_map|diffuse_map|specular_map)\b[^>]*>)([^<]+)(<\/(?:uri|albedo_map|normal_map|roughness_map|metalness_map|emissive_map|environment_map|diffuse_map|specular_map)>)/gi;
@@ -818,8 +821,24 @@ async function resolveDirectFuelFileUrisAsync(
   if (directFileUrls.size === 0) return xml;
 
   const rewrittenByRaw = new Map<string, string>();
-  const entries = Array.from(directFileUrls.entries());
-  await runWithConcurrency(entries, MAX_PARALLEL_FETCHES, async ([raw, parsed]) => {
+  const remoteToFetch: Array<[string, FuelUriParts]> = [];
+
+  for (const [raw, parsed] of directFileUrls.entries()) {
+    // Prefer matching local archive file first (e.g. uploaded Spot zip bundling
+    // `meshes/body.dae` + `meshes/spot_mat.png` while its SDF cites a legacy
+    // `fuel.ignitionrobotics.org/.../files/meshes/body.dae` URI). This avoids
+    // redundant Fuel downloads and preserves co-located local textures!
+    const localMatch = parsed.filePath
+      ? resolvePathInFileMap(parsed.filePath, baseDir, ctx.files)
+      : null;
+    if (localMatch && !localMatch.startsWith("fuel/")) {
+      rewrittenByRaw.set(raw, localMatch);
+      continue;
+    }
+    remoteToFetch.push([raw, parsed]);
+  }
+
+  await runWithConcurrency(remoteToFetch, MAX_PARALLEL_FETCHES, async ([raw, parsed]) => {
     const destPath = `${parsed.storagePrefix}/${parsed.filePath}`;
     if (!ctx.files.has(destPath)) {
       const fetchUrl = `${parsed.proxyBaseUrl}/${encodeURIComponent(parsed.version)}/files/${encodePosixSegments(parsed.filePath!)}`;
@@ -870,14 +889,19 @@ export async function expandIncludesWithFuelAsync(
     return sdfXml;
   }
 
+  // Strip XML comments before scanning for `<include>` so commented-out
+  // includes (e.g. Fuel `Jetty World`) are never expanded or corrupted by
+  // comments inside included model SDFs.
+  const cleanSdfXml = stripXmlComments(sdfXml);
+
   const includeRe = /<include\b[^>]*>[\s\S]*?<\/include>/gi;
   const matches: Array<{ start: number; end: number; block: string }> = [];
   let m: RegExpExecArray | null;
-  while ((m = includeRe.exec(sdfXml)) !== null) {
+  while ((m = includeRe.exec(cleanSdfXml)) !== null) {
     matches.push({ start: m.index, end: m.index + m[0].length, block: m[0] });
   }
   if (matches.length === 0) {
-    return depth === 0 ? resolveDirectFuelFileUrisAsync(sdfXml, ctx) : sdfXml;
+    return depth === 0 ? resolveDirectFuelFileUrisAsync(cleanSdfXml, ctx, baseDir) : cleanSdfXml;
   }
 
   // Prefetch all unique Fuel includes at this level in bounded parallel batches
@@ -908,7 +932,7 @@ export async function expandIncludesWithFuelAsync(
   let lastIndex = 0;
 
   for (const item of matches) {
-    pieces.push(sdfXml.slice(lastIndex, item.start));
+    pieces.push(cleanSdfXml.slice(lastIndex, item.start));
     lastIndex = item.end;
 
     const uriMatch = item.block.match(/<uri\b[^>]*>([^<]+)<\/uri>/i);
@@ -1020,9 +1044,9 @@ export async function expandIncludesWithFuelAsync(
     pieces.push(expandedChild);
   }
 
-  pieces.push(sdfXml.slice(lastIndex));
+  pieces.push(cleanSdfXml.slice(lastIndex));
   const combined = pieces.join("");
-  return depth === 0 ? resolveDirectFuelFileUrisAsync(combined, ctx) : combined;
+  return depth === 0 ? resolveDirectFuelFileUrisAsync(combined, ctx, baseDir) : combined;
 }
 
 // ---------------------------------------------------------------------------

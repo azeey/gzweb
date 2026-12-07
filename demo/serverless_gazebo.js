@@ -1,17 +1,89 @@
 import {
   buildSceneHierarchy,
+  ConsoleLogStore,
+  eulerRpyToQuat,
   filterSceneTree,
+  formatLogTimestamp,
+  inferLogSource,
   installVirtualAssetFetchInterceptor,
   loadFuelWorld,
   loadZippedWorld,
   parseCameraPoseParam,
   parseFuelUri,
+  quatToEulerRpy,
   RENDERER_FEATURE,
   SERVERLESS_WORLD_PRESETS,
   ServerlessGazebo,
   TeleopKeyState,
   VIRTUAL_ASSET_PREFIX,
 } from "../dist/gzweb-remote.module.js";
+
+// ---------------------------------------------------------------------------
+// 0. In-App Console Log Store & Global Console/Error Capture
+// ---------------------------------------------------------------------------
+
+const consoleStore = new ConsoleLogStore(500);
+let consoleFilter = "all";
+let consoleAutoScroll = true;
+
+function stringifyConsoleArgs(args) {
+  return args
+    .map((a) => {
+      if (typeof a === "string") return a;
+      if (a instanceof Error) return a.message || String(a);
+      try {
+        return JSON.stringify(a);
+      } catch {
+        return String(a);
+      }
+    })
+    .join(" ");
+}
+
+function logToConsole(level, source, message) {
+  consoleStore.add(level, source, message);
+}
+
+(function installConsoleCapture() {
+  if (typeof window === "undefined" || window.__gzConsoleCaptureInstalled) return;
+  window.__gzConsoleCaptureInstalled = true;
+  const origLog = console.log.bind(console);
+  const origInfo = console.info.bind(console);
+  const origWarn = console.warn.bind(console);
+  const origError = console.error.bind(console);
+
+  console.log = (...args) => {
+    origLog(...args);
+    const msg = stringifyConsoleArgs(args);
+    if (msg) consoleStore.add("info", inferLogSource(msg), msg);
+  };
+  console.info = (...args) => {
+    origInfo(...args);
+    const msg = stringifyConsoleArgs(args);
+    if (msg) consoleStore.add("info", inferLogSource(msg), msg);
+  };
+  console.warn = (...args) => {
+    origWarn(...args);
+    const msg = stringifyConsoleArgs(args);
+    if (msg) consoleStore.add("warn", inferLogSource(msg), msg);
+  };
+  console.error = (...args) => {
+    origError(...args);
+    const msg = stringifyConsoleArgs(args);
+    if (msg) consoleStore.add("error", inferLogSource(msg), msg);
+  };
+
+  window.addEventListener("error", (ev) => {
+    const msg = ev?.message || String(ev?.error || "Uncaught window error");
+    consoleStore.add("error", inferLogSource(msg), msg);
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev?.reason;
+    const msg =
+      reason instanceof Error ? reason.message : String(reason || "Unhandled promise rejection");
+    consoleStore.add("error", inferLogSource(msg), msg);
+  });
+})();
 
 // ---------------------------------------------------------------------------
 // 1. Real-Time Streaming Fetch Byte Tracker + Virtual Asset Hook
@@ -250,6 +322,24 @@ const el = {
   statusDetail: document.getElementById("status-detail"),
   statusActions: document.getElementById("status-actions"),
   btnFallbackFilament: document.getElementById("btn-fallback-filament"),
+  btnDismissStatus: document.getElementById("btn-dismiss-status"),
+  btnStatusDismiss: document.getElementById("btn-status-dismiss"),
+  btnToggleConsole: document.getElementById("btn-toggle-console"),
+  consoleBadge: document.getElementById("console-badge"),
+  consoleDrawer: document.getElementById("console-drawer"),
+  consoleCount: document.getElementById("console-count"),
+  consoleLogList: document.getElementById("console-log-list"),
+  consoleFilterButtons: Array.from(document.querySelectorAll(".console-filter-btn")),
+  btnConsoleCopy: document.getElementById("btn-console-copy"),
+  btnConsoleClear: document.getElementById("btn-console-clear"),
+  btnConsoleClose: document.getElementById("btn-console-close"),
+  poseInspector: document.getElementById("pose-inspector"),
+  posePx: document.getElementById("pose-px"),
+  posePy: document.getElementById("pose-py"),
+  posePz: document.getElementById("pose-pz"),
+  poseRoll: document.getElementById("pose-roll"),
+  posePitch: document.getElementById("pose-pitch"),
+  poseYaw: document.getElementById("pose-yaw"),
   lidarTitle: document.getElementById("lidar-title"),
   driveHintPill: document.getElementById("drive-hint-pill"),
   driveHintText: document.getElementById("drive-hint-text"),
@@ -364,6 +454,7 @@ let cachedSceneTree = [];
 let lastTreeDigest = "";
 let lastSettingsDigest = "";
 let selectedEntityId = null;
+let selectedEntityName = "";
 let selectedTreeKey = null;
 let isSliderDragging = false;
 let worldHasSensors = false;
@@ -448,6 +539,7 @@ if (el.fuelModal) {
 }
 
 function resetLoadingOverlay(worldKey, phase = "world") {
+  clearAllErrors();
   activeWorldKey = worldKey;
   if (progressState.fadeTimer) {
     clearTimeout(progressState.fadeTimer);
@@ -580,6 +672,19 @@ function renderLoadingOverlay(stats = null) {
   if (el.loadingBytes) el.loadingBytes.textContent = snap.detail;
 }
 
+function hideLoadingOverlayNow() {
+  if (progressState.fadeTimer) {
+    clearTimeout(progressState.fadeTimer);
+    progressState.fadeTimer = null;
+  }
+  progressState.visible = false;
+  progressState.activeCount = 0;
+  if (el.loadingOverlay) {
+    el.loadingOverlay.classList.remove("fade-out");
+    el.loadingOverlay.classList.add("hidden");
+  }
+}
+
 function dismissLoadingOverlay(stats = null) {
   if (!progressState.visible) return;
   progressState.phase = "ready";
@@ -645,21 +750,156 @@ function setConnPill(state, label) {
 }
 
 function showOverlay(title, detail, isError = false, showFilamentFallback = false) {
-  if (el.loadingOverlay) el.loadingOverlay.classList.add("hidden");
-  progressState.visible = false;
+  hideLoadingOverlayNow();
   el.statusOverlay.classList.remove("hidden");
   el.statusTitle.textContent = title;
   el.statusDetail.textContent = detail;
   el.statusCard.classList.toggle("error", isError);
   el.statusSpinner.classList.toggle("hidden", isError);
+  if (el.btnDismissStatus) {
+    el.btnDismissStatus.classList.toggle("hidden", !isError);
+  }
   if (el.statusActions) {
-    el.statusActions.classList.toggle("hidden", !showFilamentFallback);
+    el.statusActions.classList.toggle("hidden", !isError && !showFilamentFallback);
+  }
+  if (el.btnFallbackFilament) {
+    el.btnFallbackFilament.classList.toggle("hidden", !showFilamentFallback);
+  }
+  if (el.btnStatusDismiss) {
+    el.btnStatusDismiss.classList.toggle("hidden", !isError);
   }
 }
 
 function hideOverlay() {
   el.statusOverlay.classList.add("hidden");
 }
+
+function clearAllErrors() {
+  hideOverlay();
+  if (el.toastContainer) {
+    const errToasts = el.toastContainer.querySelectorAll(".toast-item.error");
+    errToasts.forEach((n) => n.remove());
+  }
+  if (typeof app !== "undefined" && app && app.isBooted() && app.getStatus() !== "error") {
+    setConnPill("connected", app.getStatus() === "ready" ? "LIVE" : "SAB");
+  }
+}
+
+if (el.btnDismissStatus) {
+  el.btnDismissStatus.addEventListener("click", () => hideOverlay());
+}
+if (el.btnStatusDismiss) {
+  el.btnStatusDismiss.addEventListener("click", () => hideOverlay());
+}
+
+// ---------------------------------------------------------------------------
+// 3b. In-App Console Log Drawer Rendering & Wiring
+// ---------------------------------------------------------------------------
+
+function renderConsoleDrawer() {
+  if (!el.consoleLogList) return;
+  const unread = consoleStore.getUnreadBadgeCount();
+  const unreadErrs = consoleStore.getUnreadErrorCount();
+  if (el.consoleBadge) {
+    el.consoleBadge.textContent = unread > 99 ? "99+" : String(unread);
+    el.consoleBadge.classList.toggle("hidden", unread === 0);
+    el.consoleBadge.classList.toggle("has-errors", unreadErrs > 0);
+  }
+  const counts = consoleStore.getCounts();
+  if (el.consoleCount) {
+    setTextIfChanged(el.consoleCount, String(counts.total));
+  }
+  if (!consoleStore.isDrawerOpen()) {
+    return;
+  }
+
+  const entries = consoleStore.getEntries(consoleFilter);
+  if (entries.length === 0) {
+    el.consoleLogList.innerHTML = '<div class="empty-hint">No matching log entries.</div>';
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const e of entries) {
+    const row = document.createElement("div");
+    row.className = `console-row level-${e.level}`;
+
+    const ts = document.createElement("span");
+    ts.className = "console-ts";
+    ts.textContent = formatLogTimestamp(e.timestampMs);
+
+    const src = document.createElement("span");
+    src.className = `console-src src-${e.source}`;
+    src.textContent = e.source;
+
+    const msg = document.createElement("span");
+    msg.className = "console-msg";
+    msg.textContent = e.message;
+
+    row.appendChild(ts);
+    row.appendChild(src);
+    row.appendChild(msg);
+    frag.appendChild(row);
+  }
+  el.consoleLogList.innerHTML = "";
+  el.consoleLogList.appendChild(frag);
+  if (consoleAutoScroll) {
+    el.consoleLogList.scrollTop = el.consoleLogList.scrollHeight;
+  }
+}
+
+function setConsoleOpen(open) {
+  const next = Boolean(open);
+  consoleStore.setDrawerOpen(next);
+  el.consoleDrawer?.classList.toggle("hidden", !next);
+  el.btnToggleConsole?.classList.toggle("active", next);
+  el.btnToggleConsole?.setAttribute("aria-pressed", String(next));
+  renderConsoleDrawer();
+}
+
+consoleStore.subscribe(() => renderConsoleDrawer());
+
+if (el.btnToggleConsole) {
+  el.btnToggleConsole.addEventListener("click", () => {
+    setConsoleOpen(!consoleStore.isDrawerOpen());
+  });
+}
+if (el.btnConsoleClose) {
+  el.btnConsoleClose.addEventListener("click", () => setConsoleOpen(false));
+}
+if (el.btnConsoleClear) {
+  el.btnConsoleClear.addEventListener("click", () => consoleStore.clear());
+}
+if (el.btnConsoleCopy) {
+  el.btnConsoleCopy.addEventListener("click", () => {
+    const text = consoleStore.formatForCopy(consoleFilter);
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(
+        () => showToast("Copied console logs to clipboard.", "info", 2500),
+        () => showToast("Unable to copy logs to clipboard.", "warn", 3000),
+      );
+    }
+  });
+}
+if (el.consoleFilterButtons && el.consoleFilterButtons.length > 0) {
+  el.consoleFilterButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      consoleFilter = btn.dataset.level || "all";
+      el.consoleFilterButtons.forEach((b) =>
+        b.classList.toggle("active", b === btn),
+      );
+      renderConsoleDrawer();
+    });
+  });
+}
+if (el.consoleLogList) {
+  el.consoleLogList.addEventListener("scroll", () => {
+    const node = el.consoleLogList;
+    consoleAutoScroll =
+      node.scrollHeight - node.scrollTop - node.clientHeight < 28;
+  });
+}
+renderConsoleDrawer();
 
 function escapeHtml(str) {
   return String(str)
@@ -989,8 +1229,95 @@ const KIND_BADGE = {
   light: { glyph: "☀", title: "Light" },
 };
 
+const RAD_TO_DEG = 180 / Math.PI;
+const DEG_TO_RAD = Math.PI / 180;
+
+function getPoseInputElements() {
+  return [
+    el.posePx,
+    el.posePy,
+    el.posePz,
+    el.poseRoll,
+    el.posePitch,
+    el.poseYaw,
+  ];
+}
+
+function isEditingPoseInspector() {
+  const active = document.activeElement;
+  return Boolean(active && getPoseInputElements().includes(active));
+}
+
+function syncPoseInspector(force = false, explicitPose = null) {
+  if (!el.poseInspector) return;
+  if (selectedEntityId === null) {
+    el.poseInspector.classList.add("hidden");
+    return;
+  }
+  const scene = app.getScene();
+  const pose = explicitPose || scene?.getEntityPose(selectedEntityId);
+  if (!pose || (!pose.found && !explicitPose)) {
+    el.poseInspector.classList.add("hidden");
+    return;
+  }
+  el.poseInspector.classList.remove("hidden");
+  if (!force && isEditingPoseInspector()) {
+    return;
+  }
+  const pos = pose.pos || pose.position;
+  const quat = pose.quat || pose.orientation;
+  if (!pos || !quat) return;
+  const [roll, pitch, yaw] = quatToEulerRpy(quat);
+  if (el.posePx) el.posePx.value = pos[0].toFixed(3);
+  if (el.posePy) el.posePy.value = pos[1].toFixed(3);
+  if (el.posePz) el.posePz.value = pos[2].toFixed(3);
+  if (el.poseRoll) el.poseRoll.value = (roll * RAD_TO_DEG).toFixed(1);
+  if (el.posePitch) el.posePitch.value = (pitch * RAD_TO_DEG).toFixed(1);
+  if (el.poseYaw) el.poseYaw.value = (yaw * RAD_TO_DEG).toFixed(1);
+}
+
+function applyPoseInspectorEdit() {
+  if (selectedEntityId === null) return;
+  const px = Number(el.posePx?.value);
+  const py = Number(el.posePy?.value);
+  const pz = Number(el.posePz?.value);
+  const rollDeg = Number(el.poseRoll?.value);
+  const pitchDeg = Number(el.posePitch?.value);
+  const yawDeg = Number(el.poseYaw?.value);
+  if (
+    !Number.isFinite(px) ||
+    !Number.isFinite(py) ||
+    !Number.isFinite(pz) ||
+    !Number.isFinite(rollDeg) ||
+    !Number.isFinite(pitchDeg) ||
+    !Number.isFinite(yawDeg)
+  ) {
+    return;
+  }
+  const quat = eulerRpyToQuat(
+    rollDeg * DEG_TO_RAD,
+    pitchDeg * DEG_TO_RAD,
+    yawDeg * DEG_TO_RAD,
+  );
+  const livePose = app.getScene()?.getEntityPose(selectedEntityId);
+  const name = livePose?.name || selectedEntityName || "";
+  app.setEntityPose(selectedEntityId, name, [px, py, pz], quat);
+}
+
+for (const inp of getPoseInputElements()) {
+  if (!inp) continue;
+  inp.addEventListener("change", () => applyPoseInspectorEdit());
+  inp.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      applyPoseInspectorEdit();
+      inp.blur();
+    }
+  });
+}
+
 function renderSelection(pick, nodeKey = null) {
   selectedEntityId = pick && pick.hit ? pick.entityId || pick.visualId : null;
+  selectedEntityName = pick && pick.hit ? String(pick.name || "") : "";
   if (nodeKey !== null) {
     selectedTreeKey = nodeKey;
   } else if (!pick || !pick.hit) {
@@ -1002,6 +1329,7 @@ function renderSelection(pick, nodeKey = null) {
   if (!pick || !pick.hit) {
     el.selectionInfo.innerHTML =
       '<div class="empty-hint" style="grid-column:1/-1">Click an object or Alt+Drag to apply force</div>';
+    el.poseInspector?.classList.add("hidden");
   } else {
     el.selectionInfo.innerHTML = `
       <span class="kv-key">Name</span>
@@ -1013,6 +1341,7 @@ function renderSelection(pick, nodeKey = null) {
       <span class="kv-key">Distance</span>
       <span class="kv-val mono">${pick.distance > 0 ? pick.distance.toFixed(2) + " m" : "—"}</span>
     `;
+    syncPoseInspector(true);
   }
   const rows = el.entityList.querySelectorAll(".tree-row");
   rows.forEach((row) => {
@@ -1235,18 +1564,48 @@ const app = new ServerlessGazebo({
       setConnPill("connected", status === "ready" ? "LIVE" : "SAB");
       renderLoadingOverlay(app.getScene()?.getLiveStats() ?? null);
     } else if (status === "error") {
+      hideLoadingOverlayNow();
       setConnPill("error", "ERR");
     } else {
       setConnPill("connecting", "BOOT");
     }
   },
   onError: (err) => {
-    showOverlay(
-      isFilament ? "Filament WebGL2 Error" : "Bevy WebGPU Error",
-      err.message,
-      true,
-      !isFilament,
-    );
+    hideLoadingOverlayNow();
+    const msg = err && err.message ? err.message : String(err);
+    logToConsole("error", app.isBooted() ? "sim" : "render", msg);
+    if (app.isBooted()) {
+      // Non-fatal simulation/world error on an already running renderer:
+      // surface as dismissible error toast instead of locking the viewport.
+      showToast(`Simulation error: ${msg}`, "error", 9500);
+    } else {
+      showOverlay(
+        isFilament ? "Filament WebGL2 Error" : "Bevy WebGPU Error",
+        msg,
+        true,
+        !isFilament,
+      );
+    }
+  },
+  onLog: (entry) => {
+    const src =
+      entry.source === "sim" ||
+      entry.source === "fuel" ||
+      entry.source === "zip" ||
+      entry.source === "render" ||
+      entry.source === "ui"
+        ? entry.source
+        : "sim";
+    logToConsole(entry.level || "info", src, entry.message || "");
+  },
+  onPoseChange: (update) => {
+    if (selectedEntityId !== null && update.entityId === selectedEntityId) {
+      syncPoseInspector(false, {
+        found: true,
+        pos: update.position,
+        quat: update.orientation,
+      });
+    }
   },
   onSelect: (pick) => renderSelection(pick, null),
   onDragUpdate: (state) => {
@@ -1270,11 +1629,14 @@ const app = new ServerlessGazebo({
     renderEntityTree(true);
   },
   onWarnings: (warnings) => {
+    for (const w of warnings) {
+      logToConsole("warn", "sim", w);
+    }
     for (const w of warnings.slice(0, 3)) {
       showToast(w, "warn", 7500);
     }
     if (warnings.length > 3) {
-      showToast(`+${warnings.length - 3} more SDF warning(s) — see console.`, "warn", 5500);
+      showToast(`+${warnings.length - 3} more SDF warning(s) — see Console.`, "warn", 5500);
     }
   },
   onOdom: (odom) => renderOdom(odom),
@@ -1321,17 +1683,21 @@ function resetUiForCustomWorldLoad() {
   cachedSceneTree = [];
   cachedEntities = [];
   lastTreeDigest = "";
+  renderSelection(null, null);
   renderEntityTree(true);
 }
 
 async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
+  clearAllErrors();
   activeFuelUri = "";
   activeCustomLabel = fileName.replace(/\.zip$/i, "");
+  logToConsole("info", "zip", `Loading archive "${fileName}" (${(arrayBuffer.byteLength / (1024 * 1024)).toFixed(2)} MB)…`);
   resetLoadingOverlay("__uploaded__", "upload");
   progressState.customStage = `Extracting ${fileName}…`;
   progressState.customDetail = "Reading SDF & embedded assets locally…";
   renderLoadingOverlay();
 
+  let succeeded = false;
   try {
     const loaded = await loadZippedWorld(arrayBuffer, {
       fileName,
@@ -1372,18 +1738,20 @@ async function handleZipBufferUpload(arrayBuffer, fileName = "uploaded.zip") {
       parts.push(`${loaded.convertedMeshes.length} converted to GLB`);
     }
     const extra = parts.length > 0 ? ` (${parts.join(", ")})` : "";
-    showToast(
-      `Loaded "${loaded.worldName}" locally${extra} — ${loaded.assetCount} asset(s).`,
-      "info",
-      5500,
-    );
+    const okMsg = `Loaded "${loaded.worldName}" locally${extra} — ${loaded.assetCount} asset(s).`;
+    logToConsole("info", "zip", okMsg);
+    showToast(okMsg, "info", 5500);
+    succeeded = true;
     return loaded;
   } catch (err) {
-    dismissLoadingOverlay();
     const msg = err && err.message ? err.message : String(err);
-    console.error("Zip world upload failed:", err);
+    logToConsole("error", "zip", `Upload failed for "${fileName}": ${msg}`);
     showToast(`Upload failed: ${msg}`, "error", 9000);
     throw err;
+  } finally {
+    if (!succeeded) {
+      hideLoadingOverlayNow();
+    }
   }
 }
 
@@ -1407,11 +1775,14 @@ function waitForWorkerReady(timeoutMs = 10000) {
 }
 
 async function handleFuelUriLoad(rawUri) {
+  clearAllErrors();
   const trimmed = String(rawUri || "").trim();
   const parsed = parseFuelUri(trimmed);
   if (!parsed) {
     const msg =
       "Invalid Gazebo Fuel URI. Use https://fuel.gazebosim.org/1.0/<owner>/<models|worlds>/<name> or https://app.gazebosim.org/<owner>/fuel/<models|worlds>/<name>.";
+    hideLoadingOverlayNow();
+    logToConsole("error", "fuel", `${msg} (got "${trimmed}")`);
     showToast(msg, "error", 7500);
     throw new Error(msg);
   }
@@ -1419,11 +1790,13 @@ async function handleFuelUriLoad(rawUri) {
   setFuelModalOpen(false);
   activeFuelUri = parsed.canonicalUri;
   activeCustomLabel = parsed.name;
+  logToConsole("info", "fuel", `Fetching Fuel ${parsed.type === "worlds" ? "world" : "model"} "${parsed.owner}/${parsed.name}"…`);
   resetLoadingOverlay("__fuel__", "upload");
   progressState.customStage = `Fetching Fuel ${parsed.type === "worlds" ? "world" : "model"} "${parsed.name}"…`;
   progressState.customDetail = `${parsed.owner}/${parsed.name}`;
   renderLoadingOverlay();
 
+  let succeeded = false;
   try {
     const loaded = await loadFuelWorld(trimmed, {
       converterModuleUrl: "/dist/gzweb-mesh-converter.module.js",
@@ -1469,18 +1842,20 @@ async function handleFuelUriLoad(rawUri) {
       parts.push(`${loaded.convertedMeshes.length} GLB`);
     }
     const extra = parts.length > 0 ? ` (${parts.join(", ")})` : "";
-    showToast(
-      `Loaded Fuel "${parsed.name}"${extra} — ${loaded.assetCount} asset(s).`,
-      "info",
-      6000,
-    );
+    const okMsg = `Loaded Fuel "${parsed.name}"${extra} — ${loaded.assetCount} asset(s).`;
+    logToConsole("info", "fuel", okMsg);
+    showToast(okMsg, "info", 6000);
+    succeeded = true;
     return loaded;
   } catch (err) {
-    dismissLoadingOverlay();
     const msg = err && err.message ? err.message : String(err);
-    console.error("Gazebo Fuel load failed:", err);
+    logToConsole("error", "fuel", `Fuel load failed for "${parsed.owner}/${parsed.name}": ${msg}`);
     showToast(`Fuel load failed: ${msg}`, "error", 9500);
     throw err;
+  } finally {
+    if (!succeeded) {
+      hideLoadingOverlayNow();
+    }
   }
 }
 
@@ -1522,7 +1897,7 @@ if (el.btnUploadZip && el.inputUploadZip) {
   el.inputUploadZip.addEventListener("change", () => {
     const file = el.inputUploadZip.files && el.inputUploadZip.files[0];
     if (file) {
-      void handleZipFileUpload(file);
+      void handleZipFileUpload(file).catch(() => {});
     }
   });
 }
@@ -1556,7 +1931,7 @@ window.addEventListener("drop", (ev) => {
   const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
   if (file) {
     ev.preventDefault();
-    void handleZipFileUpload(file);
+    void handleZipFileUpload(file).catch(() => {});
   }
 });
 
@@ -1949,6 +2324,10 @@ function isTypingInField() {
 
 window.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
+    if (el.statusOverlay && !el.statusOverlay.classList.contains("hidden")) {
+      hideOverlay();
+      return;
+    }
     if (el.fuelModal && !el.fuelModal.classList.contains("hidden")) {
       setFuelModalOpen(false);
       return;
@@ -1960,6 +2339,19 @@ window.addEventListener("keydown", (ev) => {
   }
   if (isTypingInField()) return;
   if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+
+  // Global viewport transform tool shortcuts (T = Translate, R = Rotate)
+  if (ev.key === "t" || ev.key === "T") {
+    ev.preventDefault();
+    setActiveMode("translate");
+    return;
+  }
+  if (ev.key === "r" || ev.key === "R") {
+    ev.preventDefault();
+    setActiveMode("rotate");
+    return;
+  }
+
   if (el.teleopSection.classList.contains("hidden")) return;
 
   if (ev.key === " ") {
@@ -2068,6 +2460,10 @@ async function boot() {
     if (!app.isBooted() || document.hidden) return;
     syncStatsHud();
     syncSettingsHud();
+    if (selectedEntityId !== null) {
+      app.getScene()?.syncTransformGizmo();
+      syncPoseInspector(false);
+    }
   }, 250);
 
   setInterval(() => {
@@ -2143,6 +2539,15 @@ window.__gzServerlessDemo = {
   getTopicCounts: () => app.getTopicCounts(),
   getNavTopics: () => app.getNavTopics(),
   getWarnings: () => app.getLatestWarnings(),
+  getEntityPose: (id) => app.getScene()?.getEntityPose(id) ?? null,
+  setEntityPose: (id, name, pos, quat) => app.setEntityPose(id, name, pos, quat),
+  getConsoleLogs: (filter = "all") => consoleStore.getEntries(filter),
+  getConsoleUnreadCount: () => consoleStore.getUnreadBadgeCount(),
+  toggleConsole: (open) =>
+    setConsoleOpen(open === undefined ? !consoleStore.isDrawerOpen() : Boolean(open)),
+  clearConsole: () => consoleStore.clear(),
+  clearAllErrors,
+  dismissOverlay: hideOverlay,
 };
 
 void boot();

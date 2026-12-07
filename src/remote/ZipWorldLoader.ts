@@ -36,6 +36,7 @@ import {
   resolvePathInFileMap,
   rewriteRelativeUrisInXml,
   sanitizeWorldName,
+  stripXmlComments,
   wrapStandaloneModelInWorld,
 } from "./SdfAssetPipeline";
 
@@ -257,7 +258,8 @@ export function expandSdfIncludes(
   }
 
   const decoder = new TextDecoder("utf-8");
-  return sdfXml.replace(/<include\b[^>]*>[\s\S]*?<\/include>/gi, (block) => {
+  const cleanXml = stripXmlComments(sdfXml);
+  return cleanXml.replace(/<include\b[^>]*>[\s\S]*?<\/include>/gi, (block) => {
     const uriMatch = block.match(/<uri\b[^>]*>([^<]+)<\/uri>/i);
     if (!uriMatch) {
       warnings.push("Skipped <include> block missing <uri>.");

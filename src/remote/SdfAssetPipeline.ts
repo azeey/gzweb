@@ -85,6 +85,110 @@ const REGISTERED_ASSET_EXTS = new Set([
   "exr",
 ]);
 
+/**
+ * Maximum size (bytes) of an `.stl` or `.obj` collision mesh shipped raw into
+ * MuJoCo WASM MEMFS. Larger CAD meshes (such as Spot's 23 MB 465k-triangle
+ * payload STL) exceed MuJoCo's Wasm compile heap and are automatically replaced
+ * with exact Gazebo Z-up AABB `<box>` colliders.
+ */
+export const MAX_COLLISION_MESH_BYTES = 512 * 1024;
+
+/**
+ * Strips XML comments (`<!-- ... -->`) from SDF XML so commented-out `<include>`
+ * or `<model>` blocks are never expanded or accidentally corrupted by nested
+ * comments inside included models (e.g. Fuel `Jetty World`).
+ */
+export function stripXmlComments(xml: string): string {
+  return xml.replace(/<!--[\s\S]*?-->/g, "");
+}
+
+/**
+ * Fast, zero-dependency Gazebo Z-up AABB extractor for binary and ASCII `.stl`
+ * meshes so oversized STL colliders can be replaced with exact AABB `<box>`
+ * geometry without allocating Three.js scenes.
+ */
+export function extractStlGazeboAabb(stlBytes: Uint8Array): GazeboAabb | null {
+  try {
+    if (stlBytes.byteLength < 15) return null;
+    const dv = new DataView(
+      stlBytes.buffer,
+      stlBytes.byteOffset,
+      stlBytes.byteLength,
+    );
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+
+    let isBinary = false;
+    let triCount = 0;
+    if (stlBytes.byteLength >= 84) {
+      triCount = dv.getUint32(80, true);
+      const expected = 84 + triCount * 50;
+      if (triCount > 0 && expected <= stlBytes.byteLength && expected + 64 >= stlBytes.byteLength) {
+        isBinary = true;
+      }
+    }
+
+    if (isBinary) {
+      let off = 84;
+      for (let i = 0; i < triCount; i++) {
+        off += 12; // normal
+        for (let v = 0; v < 3; v++) {
+          const x = dv.getFloat32(off, true);
+          const y = dv.getFloat32(off + 4, true);
+          const z = dv.getFloat32(off + 8, true);
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          if (z < minZ) minZ = z;
+          if (z > maxZ) maxZ = z;
+          off += 12;
+        }
+        off += 2;
+      }
+    } else {
+      const text = new TextDecoder("utf-8").decode(stlBytes);
+      const re =
+        /vertex\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s+([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)/gi;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text)) !== null) {
+        const x = Number(m[1]);
+        const y = Number(m[2]);
+        const z = Number(m[3]);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) continue;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+    }
+
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return null;
+    return {
+      min: [minX, minY, minZ],
+      max: [maxX, maxY, maxZ],
+      size: [
+        Math.max(0.02, maxX - minX),
+        Math.max(0.02, maxY - minY),
+        Math.max(0.02, maxZ - minZ),
+      ],
+      center: [
+        0.5 * (minX + maxX),
+        0.5 * (minY + maxY),
+        0.5 * (minZ + maxZ),
+      ],
+    };
+  } catch {
+    return null;
+  }
+}
+
 let nextUploadSeq = 1;
 let cachedConverterPromise: Promise<MeshConverterFn> | null = null;
 
@@ -302,7 +406,39 @@ export function wrapStandaloneModelInWorld(
   if (!entity) {
     throw new Error("SDF file does not contain a <world> or <model> element.");
   }
-  const entityBlock = entity.xml;
+  let entityBlock = entity.xml;
+
+  // Lift standalone articulated models whose links extend below z = 0 (e.g.
+  // quadrupeds like Spot with feet at z = -0.69 m) so they spawn cleanly above
+  // the studio ground_plane instead of intersecting the floor.
+  if (entity.tagName === "model") {
+    const openEnd = entityBlock.indexOf(">");
+    if (openEnd >= 0) {
+      const body = entityBlock.slice(openEnd + 1);
+      const firstChildIdx = body.search(/<(?:link|joint|model|plugin)\b/i);
+      const preamble = firstChildIdx >= 0 ? body.slice(0, firstChildIdx) : body;
+      const hasTopPose = /<pose\b[^>]*>[\s\S]*?<\/pose>/i.test(preamble);
+      if (!hasTopPose) {
+        let minLinkZ = 0;
+        const linkPoseRe = /<link\b[^>]*>\s*<pose\b[^>]*>([^<]+)<\/pose>/gi;
+        let lm: RegExpExecArray | null;
+        while ((lm = linkPoseRe.exec(body)) !== null) {
+          const nums = lm[1].trim().split(/\s+/).map(Number);
+          if (nums.length >= 3 && Number.isFinite(nums[2]) && nums[2] < minLinkZ) {
+            minLinkZ = nums[2];
+          }
+        }
+        if (minLinkZ < -0.02) {
+          const liftZ = (-minLinkZ + 0.02).toFixed(4);
+          entityBlock =
+            entityBlock.slice(0, openEnd + 1) +
+            `\n      <pose>0 0 ${liftZ} 0 0 0</pose>` +
+            body;
+        }
+      }
+    }
+  }
+
   const nameMatch = entityBlock.match(
     /<(?:model|actor|light)\b[^>]*\bname\s*=\s*["']([^"']+)["']/i,
   );
@@ -820,7 +956,7 @@ export async function finalizeSdfWorldAssets(
   opts: FinalizeSdfWorldOptions,
 ): Promise<LoadedCustomWorld> {
   const { worldName, rootDir, files, warnings, onProgress } = opts;
-  let expandedXml = opts.expandedXml;
+  let expandedXml = stripXmlComments(opts.expandedXml);
 
   // Ensure the world has at least one <light> so Fuel worlds missing a Sun aren't pitch-black.
   if (/<world\b/i.test(expandedXml) && !/<light\b/i.test(expandedXml)) {
@@ -835,7 +971,7 @@ export async function finalizeSdfWorldAssets(
     expandedXml = expandedXml.replace(/(<world\b[^>]*>)/i, `$1${fallbackSun}`);
   }
 
-  // 1. Discover all referenced .dae / .obj meshes in the expanded SDF (deduplicated!).
+  // 1. Discover all referenced .dae / .obj meshes AND visual .stl meshes (deduplicated!).
   const uploadId = nextUploadSeq++;
   const uploadPrefix = `${VIRTUAL_ASSET_PREFIX}${uploadId}/`;
   const referencedConvertible = new Set<string>();
@@ -851,8 +987,22 @@ export async function finalizeSdfWorldAssets(
       referencedConvertible.add(resolved);
     }
   }
+  // Visual .stl meshes must also be converted to binary .glb because neither
+  // Bevy WebGPU nor Filament WebGL2 loads raw .stl visuals directly.
+  const visualBlockRe = /<visual\b[^>]*>[\s\S]*?<\/visual>/gi;
+  let visMatch: RegExpExecArray | null;
+  while ((visMatch = visualBlockRe.exec(expandedXml)) !== null) {
+    const innerRe = /<uri\b[^>]*>([^<]+)<\/uri>/gi;
+    let um: RegExpExecArray | null;
+    while ((um = innerRe.exec(visMatch[0])) !== null) {
+      const resolved = resolvePathInFileMap(um[1].trim(), rootDir, files);
+      if (resolved && extOf(resolved) === "stl") {
+        referencedConvertible.add(resolved);
+      }
+    }
+  }
 
-  // 2. Convert referenced .dae / .obj meshes to binary .glb via lazy Three.js module.
+  // 2. Convert referenced .dae / .obj / visual .stl meshes to binary .glb via lazy module.
   const convertedByPath = new Map<
     string,
     { virtualGlbPath: string; glbBytes: Uint8Array; aabbGz: GazeboAabb }
@@ -863,7 +1013,7 @@ export async function finalizeSdfWorldAssets(
     const converterUrl =
       opts.converterModuleUrl ?? "/dist/gzweb-mesh-converter.module.js";
     onProgress?.(
-      `Loading Collada/OBJ converter (${referencedConvertible.size} unique mesh(es))…`,
+      `Loading mesh converter (${referencedConvertible.size} unique mesh(es))…`,
     );
     const convertFn =
       opts.meshConverter ?? (await loadLazyMeshConverter(converterUrl));
@@ -877,7 +1027,7 @@ export async function finalizeSdfWorldAssets(
       );
       const scopedFiles = buildScopedFilesForMesh(meshPath, files);
       const res = await convertFn(meshPath, scopedFiles);
-      const stem = meshPath.replace(/\.(?:dae|obj)$/i, "");
+      const stem = meshPath.replace(/\.(?:dae|obj|stl)$/i, "");
       const virtualGlbPath = `${uploadPrefix}${stem}.glb`;
       convertedByPath.set(meshPath, {
         virtualGlbPath,
@@ -923,16 +1073,15 @@ export async function finalizeSdfWorldAssets(
       mime: "model/gltf-binary",
     });
     registerAlias(filePath, conv.virtualGlbPath);
-    const glbPath = filePath.replace(/\.(?:dae|obj)$/i, ".glb");
+    const glbPath = filePath.replace(/\.(?:dae|obj|stl)$/i, ".glb");
     registerAlias(glbPath, conv.virtualGlbPath);
   }
 
   for (const [filePath, rawBytes] of files.entries()) {
     const ext = extOf(filePath);
-    if (ext === "stl" || ext === "obj") {
-      virtualFiles.push({ path: filePath, bytes: rawBytes });
-    }
     if (!REGISTERED_ASSET_EXTS.has(ext)) continue;
+    // Skip registering raw .stl in renderer virtualStore when converted to .glb.
+    if (ext === "stl" && convertedByPath.has(filePath)) continue;
 
     const virtualUrl = `${uploadPrefix}${filePath}`;
     const finalBytes =
@@ -958,7 +1107,7 @@ export async function finalizeSdfWorldAssets(
   }
 
   // Optional: compute combined scaled visual AABB for standalone wrapped models
-  // so small models (Construction Cone) and large models (Forklift) frame crisply.
+  // so small models (Construction Cone) and large models (Forklift/Spot) frame crisply.
   let wrappedModelAabb: GazeboAabb | null = null;
   if (opts.autoWrappedModel) {
     let minX = Infinity;
@@ -967,6 +1116,17 @@ export async function finalizeSdfWorldAssets(
     let maxX = -Infinity;
     let maxY = -Infinity;
     let maxZ = -Infinity;
+    // Account for top-level wrapped model Z lift if present.
+    let modelOffsetZ = 0;
+    const wrappedModelPose = expandedXml.match(
+      /<model\b[^>]*>\s*<pose\b[^>]*>([^<]+)<\/pose>/i,
+    );
+    if (wrappedModelPose) {
+      const nums = wrappedModelPose[1].trim().split(/\s+/).map(Number);
+      if (nums.length >= 3 && Number.isFinite(nums[2])) {
+        modelOffsetZ = nums[2];
+      }
+    }
     const visMeshRe =
       /<visual\b[^>]*>[\s\S]*?<mesh\b[^>]*>([\s\S]*?)<\/mesh>[\s\S]*?<\/visual>/gi;
     let vm: RegExpExecArray | null;
@@ -984,10 +1144,10 @@ export async function finalizeSdfWorldAssets(
       const sc = parseScaleTuple(meshInner);
       minX = Math.min(minX, aabb.min[0] * sc[0]);
       minY = Math.min(minY, aabb.min[1] * sc[1]);
-      minZ = Math.min(minZ, aabb.min[2] * sc[2]);
+      minZ = Math.min(minZ, aabb.min[2] * sc[2] + modelOffsetZ);
       maxX = Math.max(maxX, aabb.max[0] * sc[0]);
       maxY = Math.max(maxY, aabb.max[1] * sc[1]);
-      maxZ = Math.max(maxZ, aabb.max[2] * sc[2]);
+      maxZ = Math.max(maxZ, aabb.max[2] * sc[2] + modelOffsetZ);
     }
     if (Number.isFinite(minX) && Number.isFinite(maxX)) {
       wrappedModelAabb = {
@@ -1007,9 +1167,11 @@ export async function finalizeSdfWorldAssets(
     }
   }
 
-  // 4. Rewrite <collision> mesh colliders (.dae/.glb/.gltf -> exact AABB <box>)
-  //    while preserving .stl/.obj collision meshes for MuJoCo MEMFS, and stash
-  //    finalized <collision> blocks so Step 5 only rewrites visual/material URIs.
+  // 4. Rewrite <collision> mesh colliders (.dae/.glb/.gltf AND oversized
+  //    >512 KiB .stl/.obj -> exact AABB <box>) while preserving compact .stl/.obj
+  //    collision meshes for MuJoCo MEMFS, and stash finalized <collision> blocks
+  //    so Step 5 only rewrites visual/material URIs.
+  const keptCollisionMeshes = new Set<string>();
   const stashedCollisions: string[] = [];
   expandedXml = expandedXml.replace(
     /<collision\b[^>]*>[\s\S]*?<\/collision>/gi,
@@ -1026,7 +1188,13 @@ export async function finalizeSdfWorldAssets(
           const filePath = resolvePathInFileMap(rawUri, rootDir, files);
           if (filePath) {
             const ext = extOf(filePath);
-            if (ext === "stl" || ext === "obj") {
+            const rawBytes = files.get(filePath);
+            const isCompactPhysicsMesh =
+              (ext === "stl" || ext === "obj") &&
+              rawBytes !== undefined &&
+              rawBytes.byteLength <= MAX_COLLISION_MESH_BYTES;
+            if (isCompactPhysicsMesh) {
+              keptCollisionMeshes.add(filePath);
               processed = collisionBlock.replace(
                 uriMatch[0],
                 `<uri>${filePath}</uri>`,
@@ -1034,8 +1202,16 @@ export async function finalizeSdfWorldAssets(
             } else {
               let aabb: GazeboAabb | null =
                 convertedByPath.get(filePath)?.aabbGz ?? null;
-              if (!aabb && ext === "glb") {
-                aabb = extractGlbGazeboAabb(files.get(filePath)!);
+              if (!aabb && ext === "glb" && rawBytes) {
+                aabb = extractGlbGazeboAabb(rawBytes);
+              } else if (!aabb && ext === "stl" && rawBytes) {
+                aabb = extractStlGazeboAabb(rawBytes);
+              }
+              if ((ext === "stl" || ext === "obj") && rawBytes && rawBytes.byteLength > MAX_COLLISION_MESH_BYTES) {
+                const mb = (rawBytes.byteLength / (1024 * 1024)).toFixed(1);
+                warnings.push(
+                  `Replaced oversized collision mesh "${filePath}" (${mb} MB) with exact AABB box collider for MuJoCo Wasm stability.`,
+                );
               }
               if (aabb) {
                 const scale = parseScaleTuple(meshBlock);
@@ -1060,6 +1236,14 @@ export async function finalizeSdfWorldAssets(
       return token;
     },
   );
+
+  // Only ship referenced, compact collision meshes to MuJoCo Worker MEMFS.
+  for (const filePath of keptCollisionMeshes) {
+    const rawBytes = files.get(filePath);
+    if (rawBytes) {
+      virtualFiles.push({ path: filePath, bytes: rawBytes });
+    }
+  }
 
   // 5. Rewrite visual mesh & texture URIs in SDF to direct `/__gz_virtual/<id>/...` URLs.
   expandedXml = expandedXml.replace(

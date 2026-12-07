@@ -17,6 +17,16 @@ export {
   eulerRpyToQuat,
   parseCameraPoseParam,
 } from "./BevyWasmScene";
+export {
+  ConsoleLogEntry,
+  ConsoleLogFilter,
+  ConsoleLogLevel,
+  ConsoleLogListener,
+  ConsoleLogSource,
+  ConsoleLogStore,
+  formatLogTimestamp,
+  inferLogSource,
+} from "./ConsoleLogStore";
 export { FilamentWasmScene } from "./FilamentWasmScene";
 export {
   FuelUriParts,
@@ -92,7 +102,34 @@ export {
   WorkerLike,
   WorldStats,
 } from "./ServerlessGazebo";
-export { extractGlbGazeboAabb, sanitizeColladaXml } from "./SdfAssetPipeline";
+export {
+  extractGlbGazeboAabb,
+  extractStlGazeboAabb,
+  MAX_COLLISION_MESH_BYTES,
+  sanitizeColladaXml,
+  stripXmlComments,
+} from "./SdfAssetPipeline";
+export {
+  axisAngleToQuat,
+  cameraRayFromUv,
+  computeGizmoScale,
+  computeRotateDragQuat,
+  computeTranslateDragPos,
+  GIZMO_AXIS,
+  GIZMO_MODE,
+  GizmoAxisCode,
+  GizmoModeCode,
+  hitTestRotateGizmo,
+  hitTestTranslateGizmo,
+  intersectRayPlane,
+  mulQuat,
+  normalizeQuat,
+  projectRayOntoAxis,
+  quatToEulerRpy,
+  Ray3,
+  rayToSegmentDistance,
+  rotateVecByQuat,
+} from "./TransformGizmo";
 export {
   ConvertedMeshResult,
   expandSdfIncludes,
@@ -108,6 +145,8 @@ export {
   BevyWasmSceneConfig,
   BridgeInfo,
   CameraPoseInfo,
+  EntityPoseInfo,
+  EntityPoseUpdate,
   InteractionMode,
   LiveStats,
   ORBIT_MODE,
@@ -122,6 +161,7 @@ export {
   RendererSettings,
   SceneEntityInfo,
   Vec3Tuple,
+  WorkerLogEntry,
   WorldControlCommand,
   WrenchPayload,
 } from "./types";
