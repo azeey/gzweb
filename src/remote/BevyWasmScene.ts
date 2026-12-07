@@ -162,7 +162,7 @@ interface ActivePointerState {
   lastX: number;
   lastY: number;
   moved: boolean;
-  action: "orbit" | "pan" | "select" | "drag";
+  action: "orbit" | "pan" | "select" | "drag" | "drive";
 }
 
 /**
@@ -423,7 +423,11 @@ export class BevyWasmScene {
     this.interactionMode = mode;
     if (this.canvas) {
       this.canvas.style.cursor =
-        mode === "select" ? "crosshair" : mode === "drag" ? "grab" : "default";
+        mode === "select" || mode === "drive"
+          ? "crosshair"
+          : mode === "drag"
+            ? "grab"
+            : "default";
     }
   }
 
@@ -1263,6 +1267,8 @@ export class BevyWasmScene {
         action = "pan";
       } else if (pe.button === 0 && this.interactionMode === "select") {
         action = "select";
+      } else if (pe.button === 0 && this.interactionMode === "drive") {
+        action = "drive";
       } else if (pe.button === 0) {
         action = "orbit";
       }
@@ -1327,6 +1333,17 @@ export class BevyWasmScene {
         return;
       }
 
+      if (!st.moved && st.button === 0 && st.action === "drive") {
+        let pick = this.rayPickAtClient(pe.clientX, pe.clientY);
+        if (!pick || !pick.hit) {
+          pick = this.intersectGroundPlaneAtClient(pe.clientX, pe.clientY);
+        }
+        if (pick && pick.hit) {
+          this.config.onDriveGoal?.(pick);
+        }
+        return;
+      }
+
       if (!st.moved && st.button === 0 && (st.action === "orbit" || st.action === "select")) {
         const pick = this.rayPickAtClient(pe.clientX, pe.clientY);
         if (pick && pick.hit && (pick.entityId > 0 || pick.visualId > 0)) {
@@ -1366,6 +1383,66 @@ export class BevyWasmScene {
         this.resetCamera();
       }
     });
+  }
+
+  private intersectGroundPlaneAtClient(
+    clientX: number,
+    clientY: number,
+    planeZ: number = 0,
+  ): RayPickResult | null {
+    const uv = this.clientToUv(clientX, clientY);
+    const cam = this.getCameraPose();
+    if (!uv || !cam) {
+      return null;
+    }
+    const aspect =
+      cam.aspect > 0
+        ? cam.aspect
+        : cam.height > 0
+          ? cam.width / cam.height
+          : 1.5;
+    const hfov = Math.max(0.05, Math.min(3.0, cam.hfovRad || 1.0472));
+    const tanHalfH = Math.tan(hfov * 0.5);
+    const tanHalfV = tanHalfH / aspect;
+
+    // Gazebo camera frame: +X forward, +Y left, +Z up
+    const ndcX = 2 * uv[0] - 1;
+    const ndcY = 1 - 2 * uv[1];
+    const lx = 1.0;
+    const ly = -ndcX * tanHalfH;
+    const lz = ndcY * tanHalfV;
+    const invLen = 1 / Math.hypot(lx, ly, lz);
+    const vx = lx * invLen;
+    const vy = ly * invLen;
+    const vz = lz * invLen;
+
+    // Rotate local ray direction by quaternion [qx, qy, qz, qw]
+    const [qx, qy, qz, qw] = cam.quat;
+    const tx = 2 * (qy * vz - qz * vy);
+    const ty = 2 * (qz * vx - qx * vz);
+    const tz = 2 * (qx * vy - qy * vx);
+    const dx = vx + qw * tx + (qy * tz - qz * ty);
+    const dy = vy + qw * ty + (qz * tx - qx * tz);
+    const dz = vz + qw * tz + (qx * ty - qy * tx);
+
+    if (Math.abs(dz) < 1e-5) {
+      return null;
+    }
+    const t = (planeZ - cam.pos[2]) / dz;
+    if (!Number.isFinite(t) || t <= 0.05 || t > 200) {
+      return null;
+    }
+    const hx = cam.pos[0] + dx * t;
+    const hy = cam.pos[1] + dy * t;
+    return {
+      hit: true,
+      entityId: 0,
+      visualId: 0,
+      name: "ground_plane",
+      hitPos: [hx, hy, planeZ],
+      hitNormal: [0, 0, 1],
+      distance: t,
+    };
   }
 
   private unprojectDragPoint(

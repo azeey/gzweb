@@ -5,6 +5,7 @@ export {
 } from "./BevyWasmScene";
 export { FilamentWasmScene } from "./FilamentWasmScene";
 export {
+  LoadedPluginInfo,
   MessagePortLike,
   MessagePortTransport,
   StatusCallback,
@@ -36,6 +37,9 @@ export {
   writeSabRingRecord,
 } from "./SabRing";
 export {
+  CmdVelData,
+  NavGoalData,
+  OdometryData,
   SensorDepthFrame,
   SensorImageFrame,
   SensorLidarFrame,
@@ -43,6 +47,7 @@ export {
   ServerlessGazebo,
   ServerlessGazeboConfig,
   ServerlessWorldPreset,
+  TopicCounters,
   WorkerLike,
   WorldStats,
 } from "./ServerlessGazebo";

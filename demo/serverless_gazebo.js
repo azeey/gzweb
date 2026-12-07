@@ -70,6 +70,15 @@ const el = {
   hintEngine: document.getElementById("hint-engine"),
   assetLoadingPill: document.getElementById("asset-loading-pill"),
   assetLoadingText: document.getElementById("asset-loading-text"),
+  driveHintPill: document.getElementById("drive-hint-pill"),
+  driveHintText: document.getElementById("drive-hint-text"),
+  btnDemoGoal: document.getElementById("btn-demo-goal"),
+  btnDemoGoalBanner: document.getElementById("btn-demo-goal-banner"),
+  pluginsSection: document.getElementById("plugins-section"),
+  pluginBadges: document.getElementById("plugin-badges"),
+  pluginCmdPose: document.getElementById("plugin-cmd-pose"),
+  pluginCmdVel: document.getElementById("plugin-cmd-vel"),
+  pluginOdom: document.getElementById("plugin-odom"),
   rendererButtons: Array.from(
     document.querySelectorAll("#renderer-switcher .seg-btn"),
   ),
@@ -260,7 +269,71 @@ function updateWorldUi(presetKey) {
   const hasSensors = Boolean(preset && preset.hasSensors);
   const hasDiffDrive = Boolean(preset && preset.hasDiffDrive);
   el.teleopSection.classList.toggle("hidden", !hasDiffDrive);
+  if (el.pluginsSection) {
+    el.pluginsSection.classList.toggle("hidden", !hasDiffDrive);
+  }
   setSensorsVisible(hasSensors);
+}
+
+function renderPluginsCard(plugins) {
+  if (!el.pluginsSection || !el.pluginBadges) return;
+  if (!plugins || plugins.length === 0) {
+    const preset = SERVERLESS_WORLD_PRESETS[activeWorldKey];
+    el.pluginsSection.classList.toggle("hidden", !(preset && preset.hasDiffDrive));
+    el.pluginBadges.innerHTML = "";
+    return;
+  }
+  el.pluginsSection.classList.remove("hidden");
+  el.pluginBadges.innerHTML = plugins
+    .map((p) => {
+      const shortName = String(p.name || p.filename || "plugin").replace(
+        /^gz::sim::systems::/,
+        "",
+      );
+      return `<div class="plugin-pill" title="${escapeHtml(p.name)} (${escapeHtml(p.filename)}) on ${escapeHtml(p.model)}">
+        <span class="plugin-pill-name">${escapeHtml(shortName)}</span>
+        <span class="plugin-pill-tag mono">C++ Wasm</span>
+      </div>`;
+    })
+    .join("");
+}
+
+function renderNavGoal(goal) {
+  if (!el.pluginCmdPose) return;
+  if (!goal) {
+    el.pluginCmdPose.textContent = "—";
+    return;
+  }
+  const counts = app.getTopicCounts();
+  const reachedHtml = goal.reached
+    ? '<span class="goal-reached-tag">Reached</span>'
+    : "";
+  el.pluginCmdPose.innerHTML = `${goal.x.toFixed(2)}, ${goal.y.toFixed(2)} (#${counts.cmdPose})${reachedHtml}`;
+}
+
+function renderOdom(odom) {
+  if (!el.pluginOdom) return;
+  if (!odom) {
+    el.pluginOdom.textContent = "—";
+    return;
+  }
+  const deg = ((odom.yaw * 180) / Math.PI).toFixed(0);
+  el.pluginOdom.textContent = `${odom.x.toFixed(2)}, ${odom.y.toFixed(2)} · ${deg}° · ${odom.linearVel.toFixed(2)} m/s`;
+}
+
+function renderCmdVel(cmd) {
+  if (!el.pluginCmdVel) return;
+  if (!cmd) {
+    el.pluginCmdVel.textContent = "0.00 m/s, 0.00 r/s";
+    return;
+  }
+  el.pluginCmdVel.textContent = `${cmd.linearX.toFixed(2)} m/s, ${cmd.angularZ.toFixed(2)} r/s`;
+}
+
+function triggerDemoGoal() {
+  const preset = SERVERLESS_WORLD_PRESETS[activeWorldKey];
+  const g = (preset && preset.demoGoal) || [-0.6, -3.6, 0.0];
+  app.sendDriveGoal(g[0], g[1], g[2]);
 }
 
 updateWorldUi(cfg.presetKey);
@@ -575,6 +648,10 @@ const app = new ServerlessGazebo({
       el.teleopSection.classList.remove("hidden");
     }
   },
+  onPlugins: (plugins) => renderPluginsCard(plugins),
+  onOdom: (odom) => renderOdom(odom),
+  onCmdVel: (cmd) => renderCmdVel(cmd),
+  onDriveGoal: (goal) => renderNavGoal(goal),
   onStats: (st) => {
     const rtfPct = `${(st.rtf * 100).toFixed(1)}%`;
     el.valRtf.textContent = rtfPct;
@@ -676,11 +753,21 @@ function setActiveMode(mode) {
   el.modeButtons.forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.mode === mode);
   });
+  if (el.driveHintPill) {
+    el.driveHintPill.classList.toggle("hidden", mode !== "drive");
+  }
 }
 
 el.modeButtons.forEach((btn) => {
   btn.addEventListener("click", () => setActiveMode(btn.dataset.mode));
 });
+
+if (el.btnDemoGoal) {
+  el.btnDemoGoal.addEventListener("click", () => triggerDemoGoal());
+}
+if (el.btnDemoGoalBanner) {
+  el.btnDemoGoalBanner.addEventListener("click", () => triggerDemoGoal());
+}
 
 function switchRenderer(nextRenderer) {
   const target = nextRenderer === "filament" ? "filament" : "bevy";
@@ -704,6 +791,10 @@ el.worldSelect.addEventListener("change", () => {
   const key = el.worldSelect.value;
   updateWorldUi(key);
   beginAssetStreamingBanner(key);
+  renderPluginsCard([]);
+  renderNavGoal(null);
+  renderOdom(null);
+  renderCmdVel(null);
   lastEntityDigest = "";
   void app.loadWorld(key);
 });
@@ -883,6 +974,14 @@ window.__gzServerlessDemo = {
   getLatestDepth: () => app.getLatestDepthFrame(),
   getLatestLidar: () => app.getLatestLidarFrame(),
   sendCmdVel: (lin, ang) => publishTeleop(lin, ang),
+  sendDriveGoal: (x, y, z = 0, yaw) => app.sendDriveGoal(x, y, z, yaw),
+  triggerDemoGoal,
+  getLoadedPlugins: () => app.getLoadedPlugins(),
+  getLatestOdom: () => app.getLatestOdom(),
+  getLatestCmdVel: () => app.getLatestCmdVel(),
+  getActiveGoal: () => app.getActiveGoal(),
+  getTopicCounts: () => app.getTopicCounts(),
+  getNavTopics: () => app.getNavTopics(),
 };
 
 void boot();

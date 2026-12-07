@@ -72,3 +72,8 @@ doc/
 
 # Husky
 .husky/_
+
+# Netlify build & CLI state
+.netlify/
+netlify-site/
+

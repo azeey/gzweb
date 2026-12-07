@@ -58,6 +58,7 @@ class FakeElement {
   public clientHeight = 600;
   public children: FakeElement[] = [];
   public parentElement: FakeElement | null = null;
+  public listeners: Record<string, Array<(ev: any) => void>> = {};
   public appendChild(c: FakeElement) {
     c.parentElement = this;
     this.children.push(c);
@@ -69,8 +70,21 @@ class FakeElement {
     c.parentElement = null;
     return c;
   }
-  public addEventListener() {}
-  public removeEventListener() {}
+  public addEventListener(type: string, fn: any) {
+    if (!this.listeners[type]) this.listeners[type] = [];
+    this.listeners[type].push(fn);
+  }
+  public removeEventListener(type: string, fn: any) {
+    const arr = this.listeners[type];
+    if (!arr) return;
+    const i = arr.indexOf(fn);
+    if (i >= 0) arr.splice(i, 1);
+  }
+  public emit(type: string, ev: any) {
+    for (const fn of this.listeners[type] || []) {
+      fn(ev);
+    }
+  }
   public getBoundingClientRect() {
     return { left: 0, top: 0, width: 800, height: 600 };
   }
@@ -450,5 +464,228 @@ describe("ServerlessGazebo orchestrator", () => {
     });
 
     await expect(scene.mount()).rejects.toThrow("start_bevy_v2_sab");
+  });
+
+  test("BevyWasmScene drive mode dispatches onDriveGoal on ray pick hit and z=0 ground fallback", async () => {
+    const mockWasm = createMockSabWasm();
+    mockWasm.ray_pick = jest
+      .fn()
+      .mockReturnValueOnce(
+        JSON.stringify({
+          hit: true,
+          entity_id: 42,
+          visual_id: 42,
+          name: "warehouse::floor",
+          hit_pos: [-0.6, -3.6, 0.01],
+          hit_normal: [0, 0, 1],
+          distance: 5.2,
+        }),
+      )
+      .mockReturnValueOnce(JSON.stringify({ hit: false }));
+
+    // Camera at (0, 0, 4) pitched down 45° (+X forward rotated around +Y by +45° -> dir (+0.707, 0, -0.707))
+    const sinHalf = Math.sin(Math.PI / 8);
+    const cosHalf = Math.cos(Math.PI / 8);
+    mockWasm.get_camera_pose_json = jest.fn(() =>
+      JSON.stringify({
+        pos: [0, 0, 4],
+        quat: [0, sinHalf, 0, cosHalf],
+        hfov_rad: 1.0472,
+        aspect: 800 / 600,
+        width: 800,
+        height: 600,
+      }),
+    );
+
+    const goals: any[] = [];
+    const scene = new BevyWasmScene({
+      elementId: "gz-scene",
+      sabControl: createSabControl(4096),
+      sabSensorPool: createSabSensorPool(4096),
+      wasmModuleLoader: async () => mockWasm,
+      onDriveGoal: (pick) => goals.push(pick),
+    });
+    await scene.mount();
+
+    scene.setInteractionMode("drive");
+    const canvas = container.children[0];
+    expect(canvas.style.cursor).toBe("crosshair");
+
+    // 1. Direct ray_pick hit
+    canvas.emit("pointerdown", { pointerId: 1, button: 0, clientX: 400, clientY: 300 });
+    canvas.emit("pointerup", { pointerId: 1, button: 0, clientX: 400, clientY: 300 });
+    expect(goals).toHaveLength(1);
+    expect(goals[0].hitPos[0]).toBeCloseTo(-0.6, 4);
+    expect(goals[0].hitPos[1]).toBeCloseTo(-3.6, 4);
+
+    // 2. Fallback to analytical z=0 ground plane when ray_pick misses
+    canvas.emit("pointerdown", { pointerId: 2, button: 0, clientX: 400, clientY: 300 });
+    canvas.emit("pointerup", { pointerId: 2, button: 0, clientX: 400, clientY: 300 });
+    expect(goals).toHaveLength(2);
+    expect(goals[1].name).toBe("ground_plane");
+    expect(goals[1].hitPos[0]).toBeCloseTo(4.0, 3);
+    expect(goals[1].hitPos[1]).toBeCloseTo(0.0, 3);
+    expect(goals[1].hitPos[2]).toBe(0);
+
+    // 3. Dragging (>4px) does NOT fire onDriveGoal
+    canvas.emit("pointerdown", { pointerId: 3, button: 0, clientX: 100, clientY: 100 });
+    canvas.emit("pointermove", { pointerId: 3, button: 0, clientX: 140, clientY: 100 });
+    canvas.emit("pointerup", { pointerId: 3, button: 0, clientX: 140, clientY: 100 });
+    expect(goals).toHaveLength(2);
+
+    scene.destroy();
+  });
+
+  test("ServerlessGazebo parses ready.plugins, routes sendDriveGoal & telemetry, and cancels goal on WASD", async () => {
+    const mockWasm = createMockSabWasm();
+    const { port1, port2 } = createFakeChannel();
+    const fakeWorker: WorkerLike = {
+      onmessage: null,
+      onerror: null,
+      postMessage: jest.fn(),
+      terminate: jest.fn(),
+    };
+    const fetchSpy = jest.fn(async () => ({
+      ok: true,
+      text: async () => `<sdf version="1.9"><world name="warehouse_intralogistics"/></sdf>`,
+    }));
+
+    const app = new ServerlessGazebo({
+      elementId: "gz-scene",
+      worldName: "warehouse_intralogistics",
+      sdfUrl: "/worlds/warehouse_intralogistics.sdf",
+      sabControlBytes: 65536,
+      sabSensorPoolBytes: 65536,
+      wasmModuleLoader: async () => mockWasm,
+      workerFactory: () => fakeWorker,
+      channelFactory: () => ({ port1, port2 }),
+      fetchFn: fetchSpy as any,
+    });
+    await app.boot();
+
+    port2.postMessage({
+      type: "ready",
+      world: "warehouse_intralogistics",
+      topics: [
+        { topic: "/world/warehouse_intralogistics/stats", msg_type: "gz.msgs.WorldStatistics" },
+        { topic: "/model/dingo_d/cmd_pose", msg_type: "gz.msgs.Pose" },
+        { topic: "/model/dingo_d/cmd_vel", msg_type: "gz.msgs.Twist" },
+        { topic: "/model/dingo_d/odometry", msg_type: "gz.msgs.Odometry" },
+        { topic: "/model/dingo_d/reached_pose", msg_type: "gz.msgs.Boolean" },
+      ],
+      plugins: [
+        {
+          name: "gz::sim::systems::DiffDrive",
+          filename: "gz-sim-diff-drive-system",
+          model: "dingo_d",
+          topics: ["/model/dingo_d/cmd_vel", "/model/dingo_d/odometry"],
+        },
+        {
+          name: "gz::sim::systems::DriveToPoseController",
+          filename: "gz-sim-drive-to-pose-controller-system",
+          model: "dingo_d",
+          topics: ["/model/dingo_d/cmd_pose", "/model/dingo_d/cmd_vel", "/model/dingo_d/reached_pose"],
+        },
+      ],
+    });
+
+    expect(app.getLoadedPlugins()).toHaveLength(2);
+    expect(app.getNavTopics()).toEqual({
+      cmdPose: "/model/dingo_d/cmd_pose",
+      cmdVel: "/model/dingo_d/cmd_vel",
+    });
+
+    // Omitted yaw omits orientation so worker auto-computes arrival heading
+    app.sendDriveGoal(-0.6, -3.6, 0);
+    const posePub1 = port1.sent.find(
+      (m) => m.type === "pub" && m.topic === "/model/dingo_d/cmd_pose",
+    );
+    expect(posePub1).toBeDefined();
+    expect(posePub1.data.position).toEqual({ x: -0.6, y: -3.6, z: 0 });
+    expect(posePub1.data.orientation).toBeUndefined();
+    expect(app.getActiveGoal()).toMatchObject({ x: -0.6, y: -3.6, z: 0, reached: false });
+
+    // Explicit yaw encodes Z-axis quaternion
+    app.sendDriveGoal(1.8, 1.8, 0, Math.PI / 2);
+    const posePubs = port1.sent.filter(
+      (m) => m.type === "pub" && m.topic === "/model/dingo_d/cmd_pose",
+    );
+    expect(posePubs).toHaveLength(2);
+    expect(posePubs[1].data.orientation.z).toBeCloseTo(Math.SQRT1_2, 5);
+    expect(posePubs[1].data.orientation.w).toBeCloseTo(Math.SQRT1_2, 5);
+
+    // Odometry + cmd_vel + reached_pose + authoritative plugin_stats
+    port2.postMessage({
+      type: "pub",
+      topic: "/model/dingo_d/odometry",
+      msg_type: "gz.msgs.Odometry",
+      data: {
+        pose: {
+          position: { x: 1.75, y: 1.79, z: 0 },
+          orientation: { x: 0, y: 0, z: Math.SQRT1_2, w: Math.SQRT1_2 },
+        },
+        twist: { linear: { x: 0.42 }, angular: { z: -0.15 } },
+      },
+    });
+    port2.postMessage({
+      type: "pub",
+      topic: "/model/dingo_d/cmd_vel",
+      msg_type: "gz.msgs.Twist",
+      data: { linear: { x: 0.42 }, angular: { z: -0.15 } },
+    });
+    port2.postMessage({
+      type: "pub",
+      topic: "/model/dingo_d/reached_pose",
+      msg_type: "gz.msgs.Boolean",
+      data: { data: true },
+    });
+    port2.postMessage({
+      type: "pub",
+      topic: "/world/warehouse_intralogistics/stats",
+      msg_type: "gz.msgs.WorldStatistics",
+      data: {
+        sim_time: 4.0,
+        real_time: 4.1,
+        iterations: 1000,
+        paused: false,
+        real_time_factor: 0.98,
+        plugin_stats: {
+          cmd_pose_count: 2,
+          cmd_vel_count: 45,
+          odom_count: 120,
+          reached_pose_count: 1,
+        },
+      },
+    });
+
+    expect(app.getLatestOdom()).toMatchObject({
+      x: 1.75,
+      y: 1.79,
+      linearVel: 0.42,
+      angularVel: -0.15,
+    });
+    expect(app.getLatestOdom()!.yaw).toBeCloseTo(Math.PI / 2, 4);
+    expect(app.getLatestCmdVel()).toMatchObject({ linearX: 0.42, angularZ: -0.15 });
+    expect(app.getActiveGoal()!.reached).toBe(true);
+    expect(app.getTopicCounts()).toEqual({
+      cmdPose: 2,
+      cmdVel: 45,
+      odom: 120,
+      reachedPose: 1,
+    });
+
+    // Manual WASD cancels active nav goal & publishes on canonical cmdVelTopic
+    app.sendCmdVel(0.5, 0);
+    expect(app.getActiveGoal()).toBeNull();
+    expect(
+      port1.sent.some(
+        (m) =>
+          m.type === "pub" &&
+          m.topic === "/model/dingo_d/cmd_vel" &&
+          m.data.linear.x === 0.5,
+      ),
+    ).toBe(true);
+
+    app.destroy();
   });
 });

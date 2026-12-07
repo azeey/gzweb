@@ -37,7 +37,8 @@
     "build": "rimraf dist && tsc && rollup -c",
     "format": "prettier --write .",
     "prepare": "husky",
-    "serve:serverless": "node scripts/serve_serverless.mjs"
+    "serve:serverless": "node scripts/serve_serverless.mjs",
+    "build:netlify": "node scripts/build_netlify_site.mjs"
   },
   "lint-staged": {
     "**/*": "prettier --write --ignore-unknown"

@@ -1,8 +1,10 @@
 import {
   BevyWasmScene,
+  eulerRpyToQuat,
   parseCameraPoseParam,
 } from "./BevyWasmScene";
 import {
+  LoadedPluginInfo,
   MessagePortLike,
   MessagePortTransport,
   TopicInfo,
@@ -43,6 +45,7 @@ export interface ServerlessWorldPreset {
   exposureEv?: number;
   hasSensors?: boolean;
   hasDiffDrive?: boolean;
+  demoGoal?: Vec3Tuple;
 }
 
 export const SERVERLESS_WORLD_PRESETS: Record<string, ServerlessWorldPreset> = {
@@ -79,6 +82,7 @@ export const SERVERLESS_WORLD_PRESETS: Record<string, ServerlessWorldPreset> = {
     exposureEv: 9.7,
     hasSensors: true,
     hasDiffDrive: true,
+    demoGoal: [1.8, 1.8, 0.0],
   },
   warehouse: {
     id: "warehouse",
@@ -91,8 +95,44 @@ export const SERVERLESS_WORLD_PRESETS: Record<string, ServerlessWorldPreset> = {
     exposureEv: 9.7,
     hasSensors: true,
     hasDiffDrive: true,
+    demoGoal: [-0.6, -3.6, 0.0],
   },
 };
+
+export interface OdometryData {
+  topic: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  linearVel: number;
+  angularVel: number;
+  timestampMs: number;
+}
+
+export interface CmdVelData {
+  topic: string;
+  linearX: number;
+  angularZ: number;
+  timestampMs: number;
+}
+
+export interface NavGoalData {
+  topic: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  reached: boolean;
+  timestampMs: number;
+}
+
+export interface TopicCounters {
+  cmdPose: number;
+  cmdVel: number;
+  odom: number;
+  reachedPose: number;
+}
 
 export interface WorldStats {
   simTime: number;
@@ -199,6 +239,10 @@ export interface ServerlessGazeboConfig {
   onDepthFrame?: (frame: SensorDepthFrame) => void;
   onLidarFrame?: (frame: SensorLidarFrame) => void;
   onTopics?: (topics: TopicInfo[]) => void;
+  onPlugins?: (plugins: LoadedPluginInfo[]) => void;
+  onOdom?: (odom: OdometryData) => void;
+  onCmdVel?: (cmd: CmdVelData) => void;
+  onDriveGoal?: (goal: NavGoalData) => void;
 }
 
 function defaultAssetBaseUrl(): string {
@@ -267,6 +311,18 @@ export class ServerlessGazebo {
   private latestRgb: SensorImageFrame | null = null;
   private latestDepth: SensorDepthFrame | null = null;
   private latestLidar: SensorLidarFrame | null = null;
+  private loadedPlugins: LoadedPluginInfo[] = [];
+  private latestOdom: OdometryData | null = null;
+  private latestCmdVel: CmdVelData | null = null;
+  private activeGoal: NavGoalData | null = null;
+  private topicCounts: TopicCounters = {
+    cmdPose: 0,
+    cmdVel: 0,
+    odom: 0,
+    reachedPose: 0,
+  };
+  private cmdPoseTopic: string = "/cmd_pose";
+  private cmdVelTopic: string = "/cmd_vel";
   private topicUnsubs: Array<() => void> = [];
   private subscribedTopics = new Set<string>();
 
@@ -339,6 +395,30 @@ export class ServerlessGazebo {
     return this.latestLidar;
   }
 
+  public getLoadedPlugins(): LoadedPluginInfo[] {
+    return this.loadedPlugins;
+  }
+
+  public getLatestOdom(): OdometryData | null {
+    return this.latestOdom;
+  }
+
+  public getLatestCmdVel(): CmdVelData | null {
+    return this.latestCmdVel;
+  }
+
+  public getActiveGoal(): NavGoalData | null {
+    return this.activeGoal;
+  }
+
+  public getTopicCounts(): TopicCounters {
+    return { ...this.topicCounts };
+  }
+
+  public getNavTopics(): { cmdPose: string; cmdVel: string } {
+    return { cmdPose: this.cmdPoseTopic, cmdVel: this.cmdVelTopic };
+  }
+
   /**
    * Allocates SAB rings, mounts Bevy WebGPU in SAB mode, spawns the MuJoCo
    * `gz-sim` Web Worker, and wires `MessagePort` topics.
@@ -391,6 +471,9 @@ export class ServerlessGazebo {
         wasmModuleLoader: this.config.wasmModuleLoader,
         fetchFn: this.config.fetchFn,
         onSelect: this.config.onSelect,
+        onDriveGoal: (pick: RayPickResult) => {
+          this.sendDriveGoal(pick.hitPos[0], pick.hitPos[1], 0);
+        },
         onDragUpdate: this.config.onDragUpdate,
         onError: this.config.onError,
       });
@@ -429,8 +512,12 @@ export class ServerlessGazebo {
             this.scene?.setWorldName(w);
           }
           const topics = this.portTransport.getAvailableTopics();
+          const plugins = this.portTransport.getLoadedPlugins();
+          this.loadedPlugins = plugins;
+          this.detectNavTopics(topics, plugins);
           this.config.onTopics?.(topics);
-          this.subscribeDiscoveredTopics(topics);
+          this.config.onPlugins?.(plugins);
+          this.subscribeDiscoveredTopics(topics, plugins);
           this.setStatus("ready");
         } else if (st === "error") {
           this.setStatus("error");
@@ -524,6 +611,13 @@ export class ServerlessGazebo {
     this.latestRgb = null;
     this.latestDepth = null;
     this.latestLidar = null;
+    this.loadedPlugins = [];
+    this.latestOdom = null;
+    this.latestCmdVel = null;
+    this.activeGoal = null;
+    this.topicCounts = { cmdPose: 0, cmdVel: 0, odom: 0, reachedPose: 0 };
+    this.cmdPoseTopic = "/cmd_pose";
+    this.cmdVelTopic = "/cmd_vel";
 
     this.clearTopicSubscriptions();
     this.subscribeDefaultWorldTopics(spec.worldName);
@@ -577,18 +671,82 @@ export class ServerlessGazebo {
   }
 
   /**
-   * Publishes a velocity command (`gz.msgs.Twist`) to `/cmd_vel` for
-   * driving the mobile robot in-browser.
+   * Publishes a velocity command (`gz.msgs.Twist`) to `/cmd_vel` (or the
+   * active upstream DiffDrive cmd_vel topic) for manual teleop override.
    */
   public sendCmdVel(
     linearX: number,
     angularZ: number,
-    topic: string = "/cmd_vel",
+    topic?: string,
   ): void {
-    this.portTransport.publishObject(topic, "gz.msgs.Twist", {
+    const targetTopic = topic || this.cmdVelTopic || "/cmd_vel";
+    this.portTransport.publishObject(targetTopic, "gz.msgs.Twist", {
       linear: { x: linearX, y: 0, z: 0 },
       angular: { x: 0, y: 0, z: angularZ },
     });
+    if (this.activeGoal && (linearX !== 0 || angularZ !== 0)) {
+      this.activeGoal = null;
+    }
+    this.topicCounts.cmdVel++;
+    this.latestCmdVel = {
+      topic: targetTopic,
+      linearX,
+      angularZ,
+      timestampMs: Date.now(),
+    };
+    this.config.onCmdVel?.(this.latestCmdVel);
+  }
+
+  /**
+   * Publishes a navigation goal (`gz.msgs.Pose_V` / `gz.msgs.Pose`) to
+   * `/cmd_pose` (or the discovered upstream DriveToPoseController topic).
+   * If `yaw` is omitted, omits orientation so the worker computes arrival
+   * heading `atan2(ty - cy, tx - cx)` from the robot's exact live pose.
+   */
+  public sendDriveGoal(
+    x: number,
+    y: number,
+    z: number = 0,
+    yaw?: number,
+    topic?: string,
+  ): NavGoalData {
+    const hasExplicitYaw = yaw !== undefined && Number.isFinite(yaw);
+    const targetTopic = topic || this.cmdPoseTopic || "/cmd_pose";
+    const position = { x, y, z };
+    const payload: Record<string, any> = { position };
+    let displayYaw = 0;
+
+    if (hasExplicitYaw) {
+      displayYaw = yaw!;
+      const [qx, qy, qz, qw] = eulerRpyToQuat(0, 0, displayYaw);
+      const orientation = { x: qx, y: qy, z: qz, w: qw };
+      payload.orientation = orientation;
+      payload.yaw = displayYaw;
+      payload.pose = [{ position, orientation }];
+    } else {
+      if (this.latestOdom) {
+        const dx = x - this.latestOdom.x;
+        const dy = y - this.latestOdom.y;
+        displayYaw =
+          Math.hypot(dx, dy) > 0.05 ? Math.atan2(dy, dx) : this.latestOdom.yaw;
+      }
+      payload.pose = [{ position }];
+    }
+
+    this.portTransport.publishObject(targetTopic, "gz.msgs.Pose_V", payload);
+    this.topicCounts.cmdPose++;
+    const goal: NavGoalData = {
+      topic: targetTopic,
+      x,
+      y,
+      z,
+      yaw: displayYaw,
+      reached: false,
+      timestampMs: Date.now(),
+    };
+    this.activeGoal = goal;
+    this.config.onDriveGoal?.(goal);
+    return goal;
   }
 
   /**
@@ -716,15 +874,62 @@ export class ServerlessGazebo {
       this.handleLidar("/lidar/points", data),
     );
     this.subscribeOnce("/scan", (data) => this.handleLidar("/scan", data));
+    this.subscribeOnce("/odom", (data) => this.handleOdom("/odom", data));
+    this.subscribeOnce("/cmd_vel", (data) => this.handleCmdVel("/cmd_vel", data));
+    this.subscribeOnce("/reached_pose", (data) =>
+      this.handleReachedPose("/reached_pose", data),
+    );
   }
 
-  private subscribeDiscoveredTopics(topics: TopicInfo[]): void {
-    for (const entry of topics) {
+  private detectNavTopics(
+    topics: TopicInfo[],
+    plugins: LoadedPluginInfo[],
+  ): void {
+    const allTopics: string[] = [
+      ...topics.map((t) => t.topic),
+      ...plugins.reduce<string[]>((acc, p) => acc.concat(p.topics || []), []),
+    ];
+    const cmdPoseMatch = allTopics.find(
+      (t) => t === "/cmd_pose" || t.endsWith("/cmd_pose"),
+    );
+    if (cmdPoseMatch) {
+      this.cmdPoseTopic = cmdPoseMatch;
+    }
+    const cmdVelMatch = allTopics.find(
+      (t) => t === "/cmd_vel" || t.endsWith("/cmd_vel"),
+    );
+    if (cmdVelMatch) {
+      this.cmdVelTopic = cmdVelMatch;
+    }
+  }
+
+  private subscribeDiscoveredTopics(
+    topics: TopicInfo[],
+    plugins: LoadedPluginInfo[] = [],
+  ): void {
+    const pluginTopics: TopicInfo[] = [];
+    for (const p of plugins) {
+      for (const t of p.topics || []) {
+        pluginTopics.push({ topic: t, msg_type: "" });
+      }
+    }
+    for (const entry of [...topics, ...pluginTopics]) {
       const t = entry.topic;
       const mt = (entry.msg_type || "").toLowerCase();
       if (!t || this.subscribedTopics.has(t)) continue;
       if (t.endsWith("/stats") || mt.includes("worldstatistics")) {
         this.subscribeOnce(t, (d) => this.handleStats(d));
+      } else if (
+        t === "/odom" ||
+        t.endsWith("/odom") ||
+        t.endsWith("/odometry") ||
+        mt.includes("odometry")
+      ) {
+        this.subscribeOnce(t, (d) => this.handleOdom(t, d));
+      } else if (t === "/cmd_vel" || t.endsWith("/cmd_vel") || mt.includes("twist")) {
+        this.subscribeOnce(t, (d) => this.handleCmdVel(t, d));
+      } else if (t.endsWith("/reached_pose")) {
+        this.subscribeOnce(t, (d) => this.handleReachedPose(t, d));
       } else if (t.includes("depth")) {
         this.subscribeOnce(t, (d) => this.handleDepth(t, d));
       } else if (
@@ -745,6 +950,68 @@ export class ServerlessGazebo {
     }
   }
 
+  private handleOdom(topic: string, data: any): void {
+    if (!data || typeof data !== "object") return;
+    const pos = data.position ?? data.pose?.position ?? {};
+    const ori = data.orientation ?? data.pose?.orientation;
+    let yaw = Number(data.yaw);
+    if (!Number.isFinite(yaw) && ori) {
+      const qx = Number(ori.x ?? 0);
+      const qy = Number(ori.y ?? 0);
+      const qz = Number(ori.z ?? 0);
+      const qw = Number(ori.w ?? 1);
+      yaw = Math.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz));
+    }
+    if (!Number.isFinite(yaw)) yaw = 0;
+
+    const linearVel = Number(
+      data.linear_vel ?? data.twist?.linear?.x ?? data.linear?.x ?? 0,
+    );
+    const angularVel = Number(
+      data.angular_vel ?? data.twist?.angular?.z ?? data.angular?.z ?? 0,
+    );
+
+    const odom: OdometryData = {
+      topic,
+      x: Number(pos.x ?? data.x ?? 0),
+      y: Number(pos.y ?? data.y ?? 0),
+      z: Number(pos.z ?? data.z ?? 0),
+      yaw,
+      linearVel: Number.isFinite(linearVel) ? linearVel : 0,
+      angularVel: Number.isFinite(angularVel) ? angularVel : 0,
+      timestampMs: Date.now(),
+    };
+    this.topicCounts.odom++;
+    this.latestOdom = odom;
+    this.config.onOdom?.(odom);
+  }
+
+  private handleCmdVel(topic: string, data: any): void {
+    if (!data || typeof data !== "object") return;
+    const linearX = Number(data.linear?.x ?? data.linear_vel ?? 0);
+    const angularZ = Number(data.angular?.z ?? data.angular_vel ?? 0);
+    this.topicCounts.cmdVel++;
+    this.latestCmdVel = {
+      topic,
+      linearX: Number.isFinite(linearX) ? linearX : 0,
+      angularZ: Number.isFinite(angularZ) ? angularZ : 0,
+      timestampMs: Date.now(),
+    };
+    this.config.onCmdVel?.(this.latestCmdVel);
+  }
+
+  private handleReachedPose(_topic: string, _data: any): void {
+    this.topicCounts.reachedPose++;
+    if (this.activeGoal && !this.activeGoal.reached) {
+      this.activeGoal = {
+        ...this.activeGoal,
+        reached: true,
+        timestampMs: Date.now(),
+      };
+      this.config.onDriveGoal?.(this.activeGoal);
+    }
+  }
+
   private handleStats(data: any): void {
     if (!data || typeof data !== "object") return;
     const stats: WorldStats = {
@@ -755,6 +1022,33 @@ export class ServerlessGazebo {
       rtf: Number(data.real_time_factor ?? data.rtf ?? 0),
       stepSize: Number(data.step_size ?? data.stepSize ?? 0.004),
     };
+    if (data.plugin_stats && typeof data.plugin_stats === "object") {
+      const ps = data.plugin_stats;
+      if (typeof ps.cmd_pose_count === "number") {
+        this.topicCounts.cmdPose = Math.max(
+          this.topicCounts.cmdPose,
+          ps.cmd_pose_count,
+        );
+      }
+      if (typeof ps.cmd_vel_count === "number") {
+        this.topicCounts.cmdVel = Math.max(
+          this.topicCounts.cmdVel,
+          ps.cmd_vel_count,
+        );
+      }
+      if (typeof ps.odom_count === "number") {
+        this.topicCounts.odom = Math.max(
+          this.topicCounts.odom,
+          ps.odom_count,
+        );
+      }
+      if (typeof ps.reached_pose_count === "number") {
+        this.topicCounts.reachedPose = Math.max(
+          this.topicCounts.reachedPose,
+          ps.reached_pose_count,
+        );
+      }
+    }
     this.latestStats = stats;
     this.config.onStats?.(stats);
   }

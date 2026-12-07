@@ -11,7 +11,7 @@ export type QualityTier = "low" | "medium" | "high" | "ultra";
 /**
  * Interactive viewport tool mode.
  */
-export type InteractionMode = "orbit" | "select" | "drag";
+export type InteractionMode = "orbit" | "select" | "drag" | "drive";
 
 /**
  * Orbit/pan/zoom mode codes matching Bevy `wasm_api::orbit_pan_zoom`.
@@ -267,6 +267,8 @@ export interface BevyWasmSceneConfig {
   fetchFn?: typeof fetch;
   /** Called whenever selection changes via canvas click or API. */
   onSelect?: (pick: RayPickResult | null) => void;
+  /** Called when the user clicks a 3D target point in "drive" (Click-to-Drive) mode. */
+  onDriveGoal?: (pick: RayPickResult) => void;
   /** Called on connection / lifecycle status changes. */
   onStatusChange?: (status: string) => void;
   /** Called when initialization or runtime errors occur. */

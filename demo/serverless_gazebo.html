@@ -83,6 +83,14 @@
             <button id="mode-drag" class="seg-btn" data-mode="drag">
               Mouse Drag
             </button>
+            <button
+              id="mode-drive"
+              class="seg-btn drive-btn"
+              data-mode="drive"
+              title="Click floor to command /cmd_pose via upstream DriveToPoseController -> DiffDrive"
+            >
+              Drive To
+            </button>
           </div>
 
           <div class="divider"></div>
@@ -129,6 +137,18 @@
         <span id="asset-loading-text">Streaming scene meshes…</span>
       </div>
 
+      <!-- Drive-To Mode Hint Pill -->
+      <div id="drive-hint-pill" class="drive-hint-pill glass hidden" role="status">
+        <span class="drive-hint-dot"></span>
+        <span id="drive-hint-text">
+          Click floor to send <code>/cmd_pose</code> to upstream
+          <strong>DriveToPoseController → DiffDrive</strong>
+        </span>
+        <button id="btn-demo-goal-banner" class="mini-btn demo-goal-btn">
+          Demo Goal
+        </button>
+      </div>
+
       <!-- Left Panel: Entity Tree & Picked Entity Info -->
       <aside id="entity-panel" class="side-panel left-panel glass">
         <div class="panel-header">
@@ -149,7 +169,30 @@
           <div class="empty-hint">Waiting for MuJoCo scene deltas…</div>
         </div>
 
-        <!-- Teleop Mini-Pad (shown for Mobile Robot world) -->
+        <!-- Active Upstream Gazebo Plugins Card -->
+        <div id="plugins-section" class="panel-section plugins-card hidden">
+          <div class="section-title-row">
+            <h3>Active Gazebo Plugins</h3>
+            <button
+              id="btn-demo-goal"
+              class="mini-btn demo-goal-btn"
+              title="Send open-floor /cmd_pose goal to DriveToPoseController"
+            >
+              Demo Goal
+            </button>
+          </div>
+          <div id="plugin-badges" class="plugin-badges"></div>
+          <div class="kv-grid plugin-kv">
+            <span class="kv-key">/cmd_pose</span>
+            <span class="kv-val mono" id="plugin-cmd-pose">—</span>
+            <span class="kv-key">/cmd_vel</span>
+            <span class="kv-val mono" id="plugin-cmd-vel">0.00 m/s, 0.00 r/s</span>
+            <span class="kv-key">/odom</span>
+            <span class="kv-val mono" id="plugin-odom">—</span>
+          </div>
+        </div>
+
+        <!-- Teleop Mini-Pad (shown for Mobile Robot / Warehouse worlds) -->
         <div id="teleop-section" class="panel-section teleop-card hidden">
           <div class="section-title-row">
             <h3>Robot Teleop (/cmd_vel)</h3>

@@ -69,6 +69,109 @@
   flex-shrink: 0;
 }
 
+/* Drive-To mode accent & floating hint */
+.seg-btn.drive-btn.active {
+  background: #0891b2;
+  color: #fff;
+}
+
+.drive-hint-pill {
+  position: absolute;
+  top: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--text);
+  border-color: rgba(34, 211, 238, 0.45);
+  z-index: 27;
+  white-space: nowrap;
+}
+
+.drive-hint-pill code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #22d3ee;
+}
+
+.drive-hint-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #22d3ee;
+  box-shadow: 0 0 8px #22d3ee;
+  flex-shrink: 0;
+}
+
+.demo-goal-btn {
+  background: rgba(8, 145, 178, 0.28);
+  border-color: rgba(34, 211, 238, 0.5);
+  color: #67e8f9;
+  font-weight: 600;
+}
+
+.demo-goal-btn:hover:not(:disabled) {
+  background: rgba(8, 145, 178, 0.52);
+  color: #fff;
+}
+
+/* Active Upstream Gazebo Plugins Card */
+.plugins-card {
+  border-top: 1px solid var(--panel-border);
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.plugin-badges {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.plugin-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  font-size: 11px;
+}
+
+.plugin-pill-name {
+  color: #e2e8f0;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plugin-pill-tag {
+  font-size: 10px;
+  color: #34d399;
+  flex-shrink: 0;
+}
+
+.plugin-kv {
+  font-size: 11px;
+}
+
+.goal-reached-tag {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(34, 197, 94, 0.22);
+  color: #4ade80;
+  font-size: 10px;
+  margin-left: 4px;
+}
+
 @media (max-width: 1440px) {
   .topbar {
     gap: 6px;

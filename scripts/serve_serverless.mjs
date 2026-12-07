@@ -7,6 +7,7 @@
  *
  * Usage:
  *   node scripts/serve_serverless.mjs [--port 8080] [--host 127.0.0.1] \
+ *     [--site-dir <netlify-site>] \
  *     [--pkg-dir <bevy_renderer/pkg>] [--filament-pkg-dir <filament_renderer/wasm_dist>] \
  *     [--wasm-sim-dir <wasm_build/dist>] [--worlds-dir <wasm_build/worlds>] \
  *     [--asset-root <dir>]...
@@ -51,6 +52,7 @@ function parseArgs(argv) {
   const opts = {
     host: "127.0.0.1",
     port: 8080,
+    siteDir: process.env.GZ_SITE_DIR || "",
     pkgDir: process.env.GZ_BEVY_PKG_DIR || "",
     filamentPkgDir: process.env.GZ_FILAMENT_PKG_DIR || "",
     wasmSimDir: process.env.GZ_WASM_SIM_DIR || "",
@@ -64,6 +66,8 @@ function parseArgs(argv) {
       opts.port = Number(argv[++i]);
     } else if (a === "--host" && argv[i + 1]) {
       opts.host = argv[++i];
+    } else if (a === "--site-dir" && argv[i + 1]) {
+      opts.siteDir = path.resolve(argv[++i]);
     } else if (a === "--pkg-dir" && argv[i + 1]) {
       opts.pkgDir = argv[++i];
     } else if (a === "--filament-pkg-dir" && argv[i + 1]) {
@@ -75,6 +79,18 @@ function parseArgs(argv) {
     } else if (a === "--asset-root" && argv[i + 1]) {
       opts.assetRoots.push(argv[++i]);
     }
+  }
+
+  if (opts.siteDir) {
+    opts.siteDir = fs.realpathSync(opts.siteDir);
+    const mapPath = path.join(opts.siteDir, "assets", "asset-map.json");
+    if (fs.existsSync(mapPath)) {
+      opts.siteAssetMap = JSON.parse(fs.readFileSync(mapPath, "utf8"));
+    } else {
+      opts.siteAssetMap = {};
+    }
+    opts.canonicalAssetRoots = [];
+    return opts;
   }
 
   // Auto-detect sibling rotary workspace paths when not passed explicitly.
@@ -169,7 +185,7 @@ function safeResolveUnder(rootDir, relPath) {
   }
 }
 
-function serveFile(req, res, filePath, cacheableAsset = false) {
+function serveFile(req, res, filePath, cacheControl = "no-cache") {
   let stat;
   try {
     stat = fs.statSync(filePath);
@@ -184,6 +200,12 @@ function serveFile(req, res, filePath, cacheableAsset = false) {
     return;
   }
 
+  const effectiveCache =
+    typeof cacheControl === "boolean"
+      ? cacheControl
+        ? "public, max-age=3600"
+        : "no-cache"
+      : cacheControl;
   const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
   const headers = {
     "Content-Type":
@@ -191,7 +213,7 @@ function serveFile(req, res, filePath, cacheableAsset = false) {
       "application/octet-stream",
     "Content-Length": stat.size,
     ETag: etag,
-    "Cache-Control": cacheableAsset ? "public, max-age=3600" : "no-cache",
+    "Cache-Control": effectiveCache,
   };
 
   if (req.headers["if-none-match"] === etag) {
@@ -206,6 +228,41 @@ function serveFile(req, res, filePath, cacheableAsset = false) {
     return;
   }
   fs.createReadStream(filePath).pipe(res);
+}
+
+function resolveSiteAssetUri(rawUri, assetMap) {
+  const trimmed = (rawUri || "").trim();
+  if (!trimmed || trimmed.includes("\0")) return null;
+  let decoded = trimmed;
+  try {
+    decoded = decodeURIComponent(trimmed);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0")) return null;
+  const stripped = decoded
+    .replace(/^(file|model|package):\/\//i, "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "");
+  const segments = stripped.split("/").filter((s) => s.length > 0);
+  if (segments.length === 0 || segments.some((s) => s === "..")) return null;
+  const normalized = segments.join("/");
+
+  const direct = assetMap[trimmed] ?? assetMap[normalized];
+  if (direct) {
+    return { url: direct, relPath: direct.replace(/^\/assets\//, "") };
+  }
+  for (const [key, url] of Object.entries(assetMap)) {
+    if (key.includes("/") && !key.includes("://") && normalized.endsWith("/" + key)) {
+      return { url, relPath: url.replace(/^\/assets\//, "") };
+    }
+  }
+  const base = normalized.split("/").pop() || "";
+  if (base && assetMap[base]) {
+    const url = assetMap[base];
+    return { url, relPath: url.replace(/^\/assets\//, "") };
+  }
+  return null;
 }
 
 function resolveAssetUri(uri, roots) {
@@ -329,8 +386,69 @@ const server = http.createServer((req, res) => {
   }
 
   if (pathname === "/") {
-    res.writeHead(302, { Location: "/demo/serverless_gazebo.html" });
+    res.writeHead(302, {
+      Location: opts.siteDir
+        ? "/demo/serverless_gazebo.html?renderer=filament&world=warehouse"
+        : "/demo/serverless_gazebo.html",
+    });
     res.end();
+    return;
+  }
+
+  if (opts.siteDir) {
+    if (pathname === "/assets/resolve") {
+      const rawUri = parsed.searchParams.get("uri") || "";
+      if (!rawUri.trim()) {
+        res.writeHead(400);
+        res.end("Missing uri query parameter");
+        return;
+      }
+      if (
+        rawUri.includes("\0") ||
+        /(^|\/|\\)(?:\.\.|%2e%2e)(\/|\\|$)/i.test(rawUri)
+      ) {
+        res.writeHead(403);
+        res.end("Forbidden");
+        return;
+      }
+      const resolved = resolveSiteAssetUri(rawUri, opts.siteAssetMap || {});
+      if (!resolved) {
+        res.writeHead(404);
+        res.end("Asset not found");
+        return;
+      }
+      if (parsed.searchParams.get("mode") === "json") {
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=3600",
+        });
+        res.end(
+          JSON.stringify({
+            url: resolved.url,
+            rel_path: resolved.relPath,
+          }),
+        );
+        return;
+      }
+      res.writeHead(302, {
+        Location: resolved.url,
+        "X-Resolved-Asset-Url": resolved.url,
+        "Cache-Control": "public, max-age=3600",
+      });
+      res.end();
+      return;
+    }
+
+    const staticPath = safeResolveUnder(opts.siteDir, pathname.slice(1));
+    if (!staticPath) {
+      res.writeHead(404);
+      res.end("Not Found");
+      return;
+    }
+    const cache = pathname.startsWith("/assets/")
+      ? "public, max-age=31536000, immutable"
+      : "no-cache";
+    serveFile(req, res, staticPath, cache);
     return;
   }
 
@@ -450,12 +568,20 @@ const server = http.createServer((req, res) => {
 server.listen(opts.port, opts.host, () => {
   const base = `http://${opts.host}:${opts.port}`;
   console.log(`Serverless Gazebo static COOP/COEP server listening on ${base}`);
-  console.log(`  gzweb root:     ${GZWEB_ROOT}`);
-  console.log(`  /pkg/:          ${opts.pkgDir || "(not found)"}`);
-  console.log(`  /filament_pkg/: ${opts.filamentPkgDir || "(not found)"}`);
-  console.log(`  /wasm_sim/:     ${opts.wasmSimDir || "(not found)"}`);
-  console.log(`  /worlds/:       ${opts.worldsDir || "(not found)"}`);
-  console.log(`  asset roots:    ${opts.canonicalAssetRoots.length}`);
+  if (opts.siteDir) {
+    console.log(`  mode:           Netlify site mirror (--site-dir)`);
+    console.log(`  site root:      ${opts.siteDir}`);
+    console.log(
+      `  asset map keys: ${Object.keys(opts.siteAssetMap || {}).length}`,
+    );
+  } else {
+    console.log(`  gzweb root:     ${GZWEB_ROOT}`);
+    console.log(`  /pkg/:          ${opts.pkgDir || "(not found)"}`);
+    console.log(`  /filament_pkg/: ${opts.filamentPkgDir || "(not found)"}`);
+    console.log(`  /wasm_sim/:     ${opts.wasmSimDir || "(not found)"}`);
+    console.log(`  /worlds/:       ${opts.worldsDir || "(not found)"}`);
+    console.log(`  asset roots:    ${opts.canonicalAssetRoots.length}`);
+  }
   console.log("");
   console.log(`  Bevy Shapes:        ${base}/demo/serverless_gazebo.html?renderer=bevy&world=shapes`);
   console.log(`  Bevy DamagedHelmet: ${base}/demo/serverless_gazebo.html?renderer=bevy&world=damaged_helmet`);

@@ -18,6 +18,13 @@ export interface TopicInfo {
   msg_type: string;
 }
 
+export interface LoadedPluginInfo {
+  name: string;
+  filename: string;
+  model: string;
+  topics: string[];
+}
+
 export type TopicCallback = (msg: any) => void;
 export type StatusCallback = (status: string) => void;
 
@@ -30,6 +37,7 @@ export class MessagePortTransport {
   private status: string = "disconnected";
   private world: string = "";
   private availableTopics: TopicInfo[] = [];
+  private loadedPlugins: LoadedPluginInfo[] = [];
   private subscribers = new Map<string, Set<TopicCallback>>();
   private statusListeners = new Set<StatusCallback>();
   private sceneInfoListeners = new Set<(scene: any) => void>();
@@ -55,6 +63,10 @@ export class MessagePortTransport {
 
   public getAvailableTopics(): TopicInfo[] {
     return this.availableTopics;
+  }
+
+  public getLoadedPlugins(): LoadedPluginInfo[] {
+    return this.loadedPlugins;
   }
 
   public onStatus(cb: StatusCallback): () => void {
@@ -100,6 +112,7 @@ export class MessagePortTransport {
     }
     this.world = "";
     this.availableTopics = [];
+    this.loadedPlugins = [];
     this.pendingRequests.clear();
     this.setStatus("disconnected");
   }
@@ -203,6 +216,16 @@ export class MessagePortTransport {
         }
         if (Array.isArray(msg.topics)) {
           this.availableTopics = msg.topics;
+        }
+        if (Array.isArray(msg.plugins)) {
+          this.loadedPlugins = msg.plugins.map((p: any) => ({
+            name: String(p.name ?? ""),
+            filename: String(p.filename ?? ""),
+            model: String(p.model ?? ""),
+            topics: Array.isArray(p.topics) ? p.topics.map(String) : [],
+          }));
+        } else {
+          this.loadedPlugins = [];
         }
         if (this.port) {
           for (const topic of this.subscribers.keys()) {
