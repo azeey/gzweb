@@ -616,13 +616,15 @@ export function extractGlbGazeboAabb(glbBytes: Uint8Array): GazeboAabb | null {
     }
 
     if (!Number.isFinite(minX) || !Number.isFinite(maxX)) return null;
-    // Y-up glTF -> Gazebo Z-up via rotX(+90°): gx = x, gy = -z, gz = y
+    // Both Bevy WebGPU and Filament WebGL2 spawn `.glb` meshes with identity
+    // rotation directly in Gazebo Z-up space, so node-transformed GLB bounds
+    // map 1:1 to Gazebo (gx, gy, gz) with no Y/Z axis swap.
     const gxMin = minX;
     const gxMax = maxX;
-    const gyMin = -maxZ;
-    const gyMax = -minZ;
-    const gzMin = minY;
-    const gzMax = maxY;
+    const gyMin = minY;
+    const gyMax = maxY;
+    const gzMin = minZ;
+    const gzMax = maxZ;
     return {
       min: [gxMin, gyMin, gzMin],
       max: [gxMax, gyMax, gzMax],

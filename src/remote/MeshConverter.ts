@@ -283,8 +283,28 @@ function upgradeMaterialsToStandard(root: THREE.Object3D): void {
       return;
     }
     if (obj.isMesh) {
-      if (obj.geometry && !obj.geometry.attributes?.normal) {
-        obj.geometry.computeVertexNormals();
+      if (obj.geometry) {
+        if (!obj.geometry.attributes?.normal) {
+          obj.geometry.computeVertexNormals();
+        }
+        // glTF 2.0 strictly requires VEC2 for TEXCOORD_0 / TEXCOORD_1. Collada
+        // meshes exported from 3ds Max (e.g. Fuel Construction Cone) often carry
+        // 3-component UVW coords (`itemSize === 3`), which Bevy WebGPU rejects.
+        for (const uvAttrName of ["uv", "uv2"] as const) {
+          const attr = obj.geometry.attributes?.[uvAttrName];
+          if (attr && attr.itemSize > 2) {
+            const count = attr.count;
+            const uv2 = new Float32Array(count * 2);
+            for (let i = 0; i < count; i++) {
+              uv2[i * 2] = attr.getX(i);
+              uv2[i * 2 + 1] = attr.getY(i);
+            }
+            obj.geometry.setAttribute(
+              uvAttrName,
+              new THREE.BufferAttribute(uv2, 2),
+            );
+          }
+        }
       }
       if (Array.isArray(obj.material)) {
         obj.material = obj.material.map(convertOne);
@@ -305,9 +325,9 @@ function upgradeMaterialsToStandard(root: THREE.Object3D): void {
   }
 }
 
-function computeGazeboZUpAabb(rootYUp: THREE.Object3D): GazeboAabb {
-  rootYUp.updateMatrixWorld(true);
-  const box = new THREE.Box3().setFromObject(rootYUp);
+function computeGazeboZUpAabb(rootGz: THREE.Object3D): GazeboAabb {
+  rootGz.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(rootGz);
   if (box.isEmpty()) {
     return {
       min: [-0.25, -0.25, -0.25],
@@ -317,14 +337,15 @@ function computeGazeboZUpAabb(rootYUp: THREE.Object3D): GazeboAabb {
     };
   }
 
-  // Transform Y-up Three.js/glTF bounds into Gazebo Z-up via rotX(+90°):
-  //   gx = tx, gy = -tz, gz = ty
+  // `rootGz` is already normalized into Gazebo Z-up (matching both Bevy WebGPU
+  // and Filament WebGL2, which spawn `.glb` meshes with identity rotation in
+  // Gazebo Z-up space).
   const gxMin = box.min.x;
   const gxMax = box.max.x;
-  const gyMin = -box.max.z;
-  const gyMax = -box.min.z;
-  const gzMin = box.min.y;
-  const gzMax = box.max.y;
+  const gyMin = box.min.y;
+  const gyMax = box.max.y;
+  const gzMin = box.min.z;
+  const gzMax = box.max.z;
 
   const sx = Math.max(0.02, gxMax - gxMin);
   const sy = Math.max(0.02, gyMax - gyMin);
@@ -405,7 +426,7 @@ export async function convertMeshToGlb(
       return "data:,";
     });
 
-    let rootYUp: THREE.Object3D;
+    let rootGz: THREE.Object3D;
 
     if (ext === "dae") {
       const loader = new ColladaLoader(manager);
@@ -416,7 +437,14 @@ export async function convertMeshToGlb(
           `ColladaLoader failed to parse "${meshPath}" (malformed or unsupported COLLADA XML).`,
         );
       }
-      rootYUp = collada.scene;
+      // Native Gazebo (gz-common ColladaLoader & AssimpLoader useIdentityRotation=true)
+      // ignores COLLADA <up_axis> and keeps raw coordinates directly in Gazebo Z-up
+      // while applying <unit meter="...">. Cancel THREE.ColladaLoader's automatic
+      // Z_UP -> Y_UP Rx(-90°) root rotation while preserving collada.scene.scale so
+      // Bevy WebGPU and Filament WebGL2 (which spawn .glb with identity in Gazebo Z-up)
+      // render Z_UP/Y_UP/X_UP Fuel .dae models upright 1:1 with native Gazebo.
+      collada.scene.quaternion.identity();
+      rootGz = collada.scene;
     } else if (ext === "obj") {
       const objLoader = new OBJLoader(manager);
       const mtlMatch = text.match(/^\s*mtllib\s+(.+)$/im);
@@ -432,14 +460,9 @@ export async function convertMeshToGlb(
           objLoader.setMaterials(matCreator);
         }
       }
-      const parsedObj = objLoader.parse(text);
-      // Gazebo SDF OBJ meshes are authored in Z-up; rotate into glTF Y-up
-      // so Bevy & Filament's Y-up -> Z-up glTF transform places them upright.
-      const wrapper = new THREE.Group();
-      wrapper.name = "obj_zup_to_yup";
-      wrapper.rotation.x = -Math.PI / 2;
-      wrapper.add(parsedObj);
-      rootYUp = wrapper;
+      // Gazebo SDF OBJ meshes are authored directly in Gazebo Z-up; keep raw
+      // identity orientation matching Bevy & Filament's Z-up glTF convention.
+      rootGz = objLoader.parse(text);
     } else {
       throw new Error(`Unsupported mesh conversion extension: .${ext}`);
     }
@@ -454,13 +477,13 @@ export async function convertMeshToGlb(
         };
       });
     }
-    await waitForTexturesLoaded(rootYUp);
+    await waitForTexturesLoaded(rootGz);
 
-    upgradeMaterialsToStandard(rootYUp);
-    const aabbGz = computeGazeboZUpAabb(rootYUp);
+    upgradeMaterialsToStandard(rootGz);
+    const aabbGz = computeGazeboZUpAabb(rootGz);
 
     const exporter = new GLTFExporter();
-    const glbBuffer = await exporter.parseAsync(rootYUp, {
+    const glbBuffer = await exporter.parseAsync(rootGz, {
       binary: true,
       onlyVisible: true,
       truncateDrawRange: true,

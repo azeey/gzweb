@@ -92,7 +92,7 @@ export {
   WorkerLike,
   WorldStats,
 } from "./ServerlessGazebo";
-export { sanitizeColladaXml } from "./SdfAssetPipeline";
+export { extractGlbGazeboAabb, sanitizeColladaXml } from "./SdfAssetPipeline";
 export {
   ConvertedMeshResult,
   expandSdfIncludes,
